@@ -1,5 +1,9 @@
 # db/__init__.py
-"""Database package — connection pool, 42-table ORM models, and query helpers."""
+"""Database package — connection pool, 42-table ORM models, query helpers, and catalog inspector."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 from db.connection import (
     DatabaseConnectionError,
@@ -87,6 +91,42 @@ from db.queries import (
     validate_schema_name,
 )
 
+if TYPE_CHECKING:
+    from db.inspector import (
+        EnumMetadata,
+        SchemaMetadata,
+        TableMetadata,
+        WeakConstraintFinding,
+        export_schema_artifacts,
+        inspect_schema,
+        render_schema_markdown,
+        write_schema_json,
+        write_schema_markdown,
+    )
+
+_INSPECTOR_EXPORTS = frozenset(
+    {
+        "EnumMetadata",
+        "SchemaMetadata",
+        "TableMetadata",
+        "WeakConstraintFinding",
+        "export_schema_artifacts",
+        "inspect_schema",
+        "render_schema_markdown",
+        "write_schema_json",
+        "write_schema_markdown",
+    }
+)
+
+
+def __getattr__(name: str):
+    """Lazily expose `db.inspector` symbols so `python -m db.inspector` emits no runpy warning."""
+    if name in _INSPECTOR_EXPORTS:
+        from db import inspector
+
+        return getattr(inspector, name)
+    raise AttributeError(f"module 'db' has no attribute {name!r}")
+
 __all__ = [
     "ALLOWED_SCHEMAS",
     "ALL_MODELS",
@@ -104,6 +144,7 @@ __all__ = [
     "CustomerAddress",
     "DatabaseConnectionError",
     "DatabaseQueryError",
+    "EnumMetadata",
     "Expense",
     "ImporterCredit",
     "ImporterCreditPayment",
@@ -133,20 +174,24 @@ __all__ = [
     "SalesPerson",
     "SalesTarget",
     "ScheduledReport",
+    "SchemaMetadata",
     "ShippingStatus",
     "SupplierImporter",
     "SupplierPayment",
     "SupplierPurchase",
     "SupplierPurchaseItem",
     "SystemSetting",
+    "TableMetadata",
     "TreasuryAddition",
     "User",
     "UserRole",
+    "WeakConstraintFinding",
     "app_health_check",
     "async_app_health_check",
     "async_dispose_engines",
     "async_health_check",
     "dispose_engines",
+    "export_schema_artifacts",
     "fetch_invoice_summary_counts",
     "get_app_async_engine",
     "get_app_async_session",
@@ -162,9 +207,13 @@ __all__ = [
     "get_session",
     "get_table_model",
     "health_check",
+    "inspect_schema",
     "partition_empty_tables",
+    "render_schema_markdown",
     "schema_execution_options",
     "schema_session",
     "validate_schema_name",
     "wait_for_db",
+    "write_schema_json",
+    "write_schema_markdown",
 ]
