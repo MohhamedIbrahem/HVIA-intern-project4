@@ -140,12 +140,14 @@ def setup_logging(
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
 
-    # Close and remove only our own prior handlers; leave external/pytest handlers intact
+    # Close and remove only our own prior handlers; ensure retained external handlers also sanitize
     kept_handlers: list[logging.Handler] = []
     for handler in root_logger.handlers:
         if getattr(handler, "_hvia_managed", False):
             handler.close()
         else:
+            if not any(isinstance(f, SensitiveDataFilter) for f in handler.filters):
+                handler.addFilter(pii_filter)
             kept_handlers.append(handler)
     root_logger.handlers = kept_handlers
     root_logger.addHandler(console_handler)

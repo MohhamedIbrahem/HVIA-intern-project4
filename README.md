@@ -166,13 +166,13 @@ pytest tests/ -v -m "not integration"
 pytest --cov=. --cov-report=term-missing
 ```
 
-Current Phase 1 suite: **136 tests** (59 unit, 77 integration), including app-role privilege tests, public/raw definition and sequence parity, loop-safe async lifecycle checks, ORM reflection parity, and security-posture verification.
+Current Phase 1 suite: **141 tests** (65 unit, 76 integration), including app-role privilege tests, public/raw definition and sequence parity, isolated schema sessions, loop-safe async lifecycle checks, ORM reflection parity, and security-posture verification.
 
 ---
 
 ## Project Status
 
-- **Phase 1 (Foundation & Infrastructure):** `COMPLETED` (7/7 tasks — 136 tests passing, `ruff` clean, tagged `phase-1-complete`)
+- **Phase 1 (Foundation & Infrastructure):** `COMPLETED` (7/7 tasks — 141 tests passing, 94% coverage, `ruff` clean, tagged `phase-1-complete`)
   - P1-T01 Repository Hygiene — ✅ Done (`a14cc19`)
   - P1-T02 Docker + Conda — ✅ Done (`8fee081`)
   - P1-T03 Settings & Logging — ✅ Done (`8fee081` + Phase 1 hardening)

@@ -191,7 +191,7 @@ def make_synthetic_invoice(
     """Build an arithmetic-consistent SyntheticInvoice with derived totals."""
     n = invoice_id or next(_seq)
     now = datetime.now(UTC)
-    inv_items = items or [make_synthetic_invoice_item(invoice_id=n)]
+    inv_items = [make_synthetic_invoice_item(invoice_id=n)] if items is None else items
     subtotal = sum((item.line_total for item in inv_items), Decimal("0.00"))
     disc = Decimal(str(discount_amount))
     ship = Decimal(str(shipping_price))

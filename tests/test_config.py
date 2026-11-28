@@ -179,6 +179,18 @@ class TestSettings:
         assert "***" in s.safe_database_url
         assert "app%40" not in s.safe_app_database_url
 
+    def test_query_parameter_password_masked_in_dsn_and_dumps(self):
+        """Query-string credentials (?password=...) are redacted cleanly everywhere."""
+        s = self._make_settings(
+            DATABASE_URL="postgresql://localhost/test_db?user=test_user&password=query_secret",
+            APP_DATABASE_URL="postgresql://localhost/test_db?user=app_user&password=app_query_secret",
+        )
+        assert "query_secret" not in s.safe_database_url
+        assert "query_secret" not in str(s.model_dump())
+        assert "query_secret" not in s.model_dump_json()
+        assert "app_query_secret" not in s.safe_app_database_url
+        assert "app_query_secret" not in s.model_dump_json()
+
     def test_model_dump_json_respects_include_and_indent(self):
         """model_dump_json forwards include/exclude/indent kwargs without leaking secrets."""
         import json
@@ -254,11 +266,15 @@ class TestSettings:
         assert "host.docker.internal" in s.ollama_base_url
 
     def test_allow_ipv6_loopback_and_block_bind_all(self):
-        """IPv6 ::1 is allowed; 0.0.0.0 bind-all address is blocked."""
+        """IPv6 ::1 is allowed; 0.0.0.0 bind-all and userinfo SSRF bypasses are blocked."""
         s = self._make_settings(OLLAMA_BASE_URL="http://[::1]:11434")
         assert "::1" in s.ollama_base_url
         with pytest.raises(Exception, match="SECURITY|blocked"):
             self._make_settings(OLLAMA_BASE_URL="http://0.0.0.0:11434")
+        with pytest.raises(ValidationError):
+            self._make_settings(OLLAMA_BASE_URL="http://[::1]@example.com:11434")
+        with pytest.raises(ValidationError):
+            self._make_settings(OLLAMA_BASE_URL="http://localhost@remote.invalid:11434")
 
     # --- Missing Required Fields ---
 
@@ -440,17 +456,26 @@ class TestLogging:
         assert "tb_secret_999" not in content
         assert "***" in content
 
-    def test_setup_logging_preserves_external_handlers(self, log_dir):
-        """setup_logging does not wipe third-party / pytest caplog handlers."""
-        external = logging.NullHandler()
+    def test_setup_logging_preserves_and_sanitizes_external_handlers(self, log_dir):
+        """setup_logging preserves third-party/caplog handlers AND attaches PII redaction."""
+        from io import StringIO
+
+        buf = StringIO()
+        external = logging.StreamHandler(buf)
         root = logging.getLogger()
         root.addHandler(external)
         try:
             self._setup_with_env(log_dir)
             assert external in root.handlers
+            child = logging.getLogger("child.propagated")
+            child.warning("Propagated password=child_secret_value")
+            output = buf.getvalue()
+            assert "child_secret_value" not in output
+            assert "***" in output
         finally:
             if external in root.handlers:
                 root.removeHandler(external)
+            external.close()
 
     def test_log_execution_decorator_failure(self, log_dir):
         """log_execution logs full traceback on exception and re-raises."""

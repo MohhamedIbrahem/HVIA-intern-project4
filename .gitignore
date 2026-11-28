@@ -43,6 +43,12 @@ backups/
 # --- SQL Script Whitelist (Phase 6 deliverables, DDL/ETL only) ---
 !sql/**/*.sql
 !db/sql/**/*.sql
+# Keep dump/backup/training names ignored even inside whitelisted directories
+*dump*.sql
+*backup*.sql
+*original*.sql
+*training*.sql
+amira_*.sql
 
 # --- Generated Reports & Logs ---
 logs/

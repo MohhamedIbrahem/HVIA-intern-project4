@@ -44,15 +44,6 @@ def _pg_is_healthy() -> bool:
         return False
 
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skipif(
-        not _pg_is_healthy(),
-        reason="PostgreSQL container 'hvia_postgres' is not running/healthy",
-    ),
-]
-
-
 @pytest.fixture(autouse=True)
 def _reset_engines():
     """Reset engine singletons and settings cache between tests."""
@@ -67,6 +58,11 @@ def _reset_engines():
 # ---------------------------------------------------------------------------
 # Integration: Health Check
 # ---------------------------------------------------------------------------
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not _pg_is_healthy(),
+    reason="PostgreSQL container 'hvia_postgres' is not running/healthy",
+)
 class TestHealthCheck:
 
     def test_health_check_returns_true(self):
@@ -87,10 +83,15 @@ class TestHealthCheck:
 
 
 # ---------------------------------------------------------------------------
-# Unit: wait_for_db retry logic
+# Unit + Integration: wait_for_db retry logic
 # ---------------------------------------------------------------------------
 class TestWaitForDB:
 
+    @pytest.mark.integration
+    @pytest.mark.skipif(
+        not _pg_is_healthy(),
+        reason="PostgreSQL container 'hvia_postgres' is not running/healthy",
+    )
     def test_succeeds_immediately(self):
         wait_for_db(retries=2, backoff_seconds=0.01)
 
@@ -113,6 +114,11 @@ class TestWaitForDB:
 # ---------------------------------------------------------------------------
 # Integration: Session error handling
 # ---------------------------------------------------------------------------
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not _pg_is_healthy(),
+    reason="PostgreSQL container 'hvia_postgres' is not running/healthy",
+)
 class TestSessionErrors:
 
     def test_invalid_sql_raises_query_error(self):
@@ -149,6 +155,11 @@ class TestSessionErrors:
 # ---------------------------------------------------------------------------
 # Integration: Async
 # ---------------------------------------------------------------------------
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not _pg_is_healthy(),
+    reason="PostgreSQL container 'hvia_postgres' is not running/healthy",
+)
 class TestAsync:
 
     @pytest.mark.asyncio
@@ -220,6 +231,11 @@ class TestAsync:
 # ---------------------------------------------------------------------------
 # Integration: Non-superuser app role
 # ---------------------------------------------------------------------------
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not _pg_is_healthy(),
+    reason="PostgreSQL container 'hvia_postgres' is not running/healthy",
+)
 class TestAppRole:
 
     def test_app_health_check_returns_true(self):
@@ -327,9 +343,17 @@ class TestAppRole:
 # ---------------------------------------------------------------------------
 # Integration: Engine config
 # ---------------------------------------------------------------------------
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not _pg_is_healthy(),
+    reason="PostgreSQL container 'hvia_postgres' is not running/healthy",
+)
 class TestEngineConfig:
 
     def test_pool_settings(self):
+        from config.settings import get_settings
+
+        settings = get_settings()
         engine = get_engine()
-        assert engine.pool.size() == 5
-        assert engine.pool._max_overflow == 10
+        assert engine.pool.size() == settings.db_pool_size
+        assert engine.pool._max_overflow == settings.db_max_overflow

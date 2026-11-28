@@ -48,6 +48,7 @@ from db.queries import (
     get_table_model,
     partition_empty_tables,
     schema_execution_options,
+    schema_session,
     validate_schema_name,
 )
 from etl.restore import EXPECTED_TABLE_COUNT
@@ -506,16 +507,34 @@ class TestORMQueriesAndRelationshipsIntegration:
         )
         assert raw_inv is not None
 
-    def test_app_role_reads_raw_and_public_through_orm(self, db_app_session: Session):
-        """The non-superuser app role can read raw/public but cannot mutate raw."""
+    def test_app_role_reads_raw_and_public_through_orm(self, db_engine: Engine, db_app_session: Session):
+        """The non-superuser app role can read raw/public via isolated schema_session."""
         raw_counts = get_schema_row_counts(db_app_session, schema="raw")
         public_counts = get_schema_row_counts(db_app_session, schema="public")
         assert raw_counts == public_counts
         assert raw_counts["invoices"] > 0
 
-        raw_inv = db_app_session.scalar(
-            select(Invoice).limit(1),
-            execution_options=schema_execution_options("raw"),
-        )
-        assert raw_inv is not None
-        assert isinstance(raw_inv.payment_status, PaymentStatus)
+        with schema_session(schema="raw") as raw_session:
+            raw_inv = raw_session.scalar(select(Invoice).limit(1))
+            assert raw_inv is not None
+            assert isinstance(raw_inv.payment_status, PaymentStatus)
+            assert raw_inv.customer is not None
+
+        # Dedicated schema_session must not collide with cached objects in another session
+        with schema_session(db_engine, schema="public") as pub_session, schema_session(
+            db_engine, schema="raw"
+        ) as isolated_raw_session:
+            pub_inv = pub_session.scalar(select(Invoice).order_by(Invoice.id).limit(1))
+            raw_inv = isolated_raw_session.scalar(select(Invoice).order_by(Invoice.id).limit(1))
+            assert pub_inv is not None and raw_inv is not None
+            assert pub_inv is not raw_inv
+
+    def test_repr_safe_when_detached_and_expired(self, db_session: Session):
+        """Expired detached ORM objects render `<unloaded>` instead of raising DetachedInstanceError."""
+        inv = db_session.scalar(select(Invoice).limit(1))
+        assert inv is not None
+        db_session.expire(inv)
+        db_session.expunge(inv)
+        rendered = repr(inv)
+        assert rendered.startswith("<Invoice(")
+        assert "<unloaded>" in rendered

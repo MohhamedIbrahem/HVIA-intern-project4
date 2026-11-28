@@ -115,6 +115,8 @@ class TestRestoreVerification:
         assert summary["enum_match"] is True
         assert summary["row_counts_match"] is True
         assert summary["metadata_match"] is True
+        assert summary["fk_definitions_match"] is True
+        assert summary["default_definitions_match"] is True
         assert summary["security_match"] is True
         assert summary["enum_types"] == EXPECTED_ENUM_TYPES
         assert summary["raw_row_trigger_count"] == EXPECTED_TABLE_COUNT
@@ -234,8 +236,8 @@ class TestRawSchemaConstraintParityAndImmutability:
             _parse_args(["--ensure-raw", "--verify-only"])
 
     def test_immutability_blocks_direct_writes(self):
-        """INSERT, UPDATE, DELETE, and TRUNCATE against raw tables must all fail."""
-        from etl.restore import _compose_cmd, _run_docker_cmd
+        """INSERT, UPDATE, DELETE, and TRUNCATE against raw tables must all fail cleanly."""
+        from etl.restore import _compose_cmd
 
         settings = get_settings()
         test_statements = [
@@ -245,15 +247,25 @@ class TestRawSchemaConstraintParityAndImmutability:
             "TRUNCATE TABLE raw.audit_logs;",
         ]
         for stmt in test_statements:
-            res = _run_docker_cmd(
-                _compose_cmd(
-                    "exec", "-T", "postgres",
-                    "psql", "-U", settings.postgres_user, "-d", settings.postgres_db,
-                    "-c", stmt,
-                ),
+            # Wrap probe in BEGIN; ... ROLLBACK; so even broken immutability never persists
+            tx_sql = f"BEGIN;\n{stmt}\nROLLBACK;\n"
+            res = subprocess.run(
+                [
+                    "docker",
+                    *_compose_cmd(
+                        "exec", "-T", "postgres",
+                        "psql", "-U", settings.postgres_user, "-d", settings.postgres_db,
+                        "-v", "ON_ERROR_STOP=1",
+                    ),
+                ],
                 check=False,
+                input=tx_sql,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
             )
-            assert res.returncode != 0, f"Write succeeded unexpectedly: {stmt}"
+            assert res.returncode != 0, f"Write succeeded unexpectedly (rolled back): {stmt}"
             assert "immutable" in (res.stderr or "").lower(), (
                 f"Expected immutability error for {stmt}, got: {res.stderr}"
             )

@@ -83,6 +83,7 @@ from db.queries import (
     get_table_model,
     partition_empty_tables,
     schema_execution_options,
+    schema_session,
     validate_schema_name,
 )
 
@@ -163,6 +164,7 @@ __all__ = [
     "health_check",
     "partition_empty_tables",
     "schema_execution_options",
+    "schema_session",
     "validate_schema_name",
     "wait_for_db",
 ]

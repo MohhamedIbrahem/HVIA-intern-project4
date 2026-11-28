@@ -10,6 +10,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,16 +37,29 @@ _LOCAL_HOSTS: set[str] = {
 }
 
 _DSN_PASSWORD_RE = re.compile(r"(postgresql(?:\+\w+)?://[^:/@]+:)[^@]+(@)")
+_DSN_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:password|pass|pwd)=)[^&]+",
+    re.IGNORECASE,
+)
 
 
 def _mask_dsn(url: str | None) -> str | None:
-    """Return a DSN string with any embedded password replaced by '***'."""
+    """Return a DSN string with userinfo and query-parameter passwords replaced by '***'."""
     if not url:
         return url
     try:
-        return make_url(url).render_as_string(hide_password=True)
+        parsed = make_url(url)
+        query = dict(parsed.query)
+        masked_query = {
+            k: ("***" if k.lower() in {"password", "pass", "pwd"} else v)
+            for k, v in query.items()
+        }
+        if masked_query != query:
+            parsed = parsed.set(query=masked_query)
+        return parsed.render_as_string(hide_password=True)
     except Exception:  # noqa: BLE001
-        return _DSN_PASSWORD_RE.sub(r"\1***\2", url)
+        masked = _DSN_PASSWORD_RE.sub(r"\1***\2", url)
+        return _DSN_QUERY_SECRET_RE.sub(r"\1***", masked)
 
 
 def _build_psycopg2_dsn(
@@ -192,17 +206,18 @@ class Settings(BaseSettings):
     @field_validator("ollama_base_url")
     @classmethod
     def _block_remote_ollama(cls, v: str) -> str:
-        """Ensure Ollama URL points to a loopback/local host only."""
-        match = re.match(r"https?://(?:\[([^\]]+)\]|([^:/]+))", v)
-        if not match:
+        """Ensure Ollama URL points to a loopback/local host without userinfo spoofing."""
+        cleaned = v.strip()
+        parsed = urlsplit(cleaned)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or not host or parsed.username or parsed.password:
             raise ValueError(f"Invalid Ollama URL: '{v}'")
-        host = (match.group(1) or match.group(2)).lower()
         if host not in _LOCAL_HOSTS:
             raise ValueError(
                 f"SECURITY VIOLATION: Remote Ollama host '{host}' is blocked. "
                 f"Ollama must run locally. Allowed hosts: {_LOCAL_HOSTS}"
             )
-        return v
+        return cleaned
 
     @property
     def safe_database_url(self) -> str:

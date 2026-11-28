@@ -9,9 +9,12 @@ and fetching baseline operational counts without hardcoding raw business records
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Any
 
 from sqlalchemy import func, select, text
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
 from db.models import (
@@ -70,6 +73,33 @@ def schema_execution_options(schema: str = "raw") -> dict[str, Any]:
     return {"schema_translate_map": {None: schema}}
 
 
+@contextmanager
+def schema_session(
+    bind: Engine | Connection | None = None,
+    *,
+    schema: str = "raw",
+) -> Generator[Session, None, None]:
+    """
+    Open a dedicated Session bound with `schema_translate_map` so ORM identity
+    maps and relationship lazy loads stay strictly isolated to `schema`.
+    Defaults to the non-superuser read-only app engine when `bind` is omitted.
+    """
+    exec_opts = schema_execution_options(schema)
+    if bind is None:
+        from db.connection import get_app_engine
+
+        target_bind = get_app_engine()
+    else:
+        target_bind = bind
+
+    mapped_bind = target_bind.execution_options(**exec_opts)
+    session = Session(bind=mapped_bind, expire_on_commit=False)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
 def get_schema_table_names(session: Session, schema: str = "public") -> list[str]:
     """Query `information_schema.tables` for all base tables in `schema`."""
     validate_schema_name(schema)
@@ -102,7 +132,7 @@ def get_schema_row_counts(session: Session, schema: str = "public") -> dict[str,
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = :schema
-              AND c.relkind = 'r'
+              AND c.relkind IN ('r', 'p')
             ORDER BY c.relname
             """
         ),
@@ -130,39 +160,32 @@ def fetch_invoice_summary_counts(
     schema: str = "raw",
 ) -> dict[str, Any]:
     """
-    Fetch read-only summary counts from `invoices` inside `schema` (defaults to `raw`).
-    Uses ORM query + `schema_translate_map`.
+    Fetch read-only summary counts from `invoices` inside `schema` in a single
+    snapshot-consistent SQL query using `schema_translate_map`.
     """
     exec_opts = schema_execution_options(schema)
 
-    total_count = (
-        session.scalar(select(func.count(Invoice.id)), execution_options=exec_opts) or 0
-    )
-    cancelled_count = (
-        session.scalar(
-            select(func.count(Invoice.id)).where(Invoice.status == OrderStatus.CANCELLED),
-            execution_options=exec_opts,
-        )
-        or 0
-    )
-    draft_count = (
-        session.scalar(
-            select(func.count(Invoice.id)).where(Invoice.is_draft.is_(True)),
-            execution_options=exec_opts,
-        )
-        or 0
-    )
-    min_created, max_created = session.execute(
-        select(func.min(Invoice.created_at), func.max(Invoice.created_at)),
+    total_count, cancelled_count, draft_count, min_created, max_created = session.execute(
+        select(
+            func.count(Invoice.id),
+            func.count(Invoice.id).filter(Invoice.status == OrderStatus.CANCELLED),
+            func.count(Invoice.id).filter(Invoice.is_draft.is_(True)),
+            func.min(Invoice.created_at),
+            func.max(Invoice.created_at),
+        ),
         execution_options=exec_opts,
     ).one()
 
+    total_int = int(total_count or 0)
+    cancelled_int = int(cancelled_count or 0)
+    draft_int = int(draft_count or 0)
+
     return {
         "schema": schema,
-        "total_invoices": int(total_count),
-        "cancelled_invoices": int(cancelled_count),
-        "active_non_cancelled": int(total_count - cancelled_count),
-        "draft_invoices": int(draft_count),
+        "total_invoices": total_int,
+        "cancelled_invoices": cancelled_int,
+        "active_non_cancelled": int(total_int - cancelled_int),
+        "draft_invoices": draft_int,
         "min_created_at": min_created,
         "max_created_at": max_created,
     }

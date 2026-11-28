@@ -67,6 +67,12 @@ class TestSyntheticFactories:
         assert inv.remaining_amount == Decimal("0.00")
         assert inv.payment_status == "PAID"
 
+    def test_invoice_factory_preserves_empty_items_list(self, invoice_factory):
+        inv = invoice_factory(items=[])
+        assert inv.items == []
+        assert inv.subtotal == Decimal("0.00")
+        assert inv.total == Decimal("0.00")
+
     def test_payment_factory_valid_model(self, payment_factory):
         pay = payment_factory(amount="55.25", method="instapay")
         assert isinstance(pay, SyntheticPayment)
@@ -94,6 +100,12 @@ class TestMockOllamaFixture:
             mock_ollama.generate_json("attempt 1")
         parsed = mock_ollama.generate_json("attempt 2")
         assert parsed["ok"] is True
+
+    def test_set_response_string_persists_across_calls(self, mock_ollama: MockOllamaController):
+        mock_ollama.set_response("{persistent_malformed")
+        for attempt in range(3):
+            with pytest.raises(json.JSONDecodeError):
+                mock_ollama.generate_json(f"retry {attempt}")
 
     def test_timeout_and_offline_modes(self, mock_ollama: MockOllamaController):
         mock_ollama.set_timeout(True)
@@ -134,6 +146,32 @@ class TestTempDirsAndIntegrationGate:
             pytest.raises(Exit, match="INTEGRATION GATE FAILED"),
         ):
             pytest_collection_modifyitems(fake_cfg, [])
+
+    def test_integration_gate_follows_selected_markers(self):
+        from _pytest.outcomes import Exit
+
+        unmarked_item = SimpleNamespace(get_closest_marker=lambda _name: None)
+        int_item = SimpleNamespace(
+            get_closest_marker=lambda name: object() if name == "integration" else None
+        )
+
+        # Excluded integration expression (e.g. "not (integration)") leaves no integration items
+        excluded_cfg = SimpleNamespace(option=SimpleNamespace(markexpr="not (integration)"))
+        env_no_require = {k: v for k, v in os.environ.items() if k != "HVIA_REQUIRE_INTEGRATION"}
+        with (
+            patch("tests.conftest._pg_is_healthy", return_value=False),
+            patch.dict(os.environ, env_no_require, clear=True),
+        ):
+            pytest_collection_modifyitems(excluded_cfg, [unmarked_item])
+
+        # Nested selected expression (e.g. "not (not integration)") triggers gate cleanly
+        included_cfg = SimpleNamespace(option=SimpleNamespace(markexpr="not (not integration)"))
+        with (
+            patch("tests.conftest._pg_is_healthy", return_value=False),
+            patch.dict(os.environ, env_no_require, clear=True),
+            pytest.raises(Exit, match="INTEGRATION GATE FAILED"),
+        ):
+            pytest_collection_modifyitems(included_cfg, [int_item])
 
 
 # ---------------------------------------------------------------------------

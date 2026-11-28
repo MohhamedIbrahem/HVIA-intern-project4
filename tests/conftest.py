@@ -60,18 +60,20 @@ def _pg_is_healthy() -> bool:
         return False
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """
     Prevent integration gate from silently passing with 100% skipped tests.
-    When `-m integration` is explicitly requested (and not `not integration`) or
-    `HVIA_REQUIRE_INTEGRATION=1` is set, fail immediately if PostgreSQL is down.
+    Inspects post-filter selected `items` so boolean `-m` expressions such as
+    `-m "not (integration)"` vs `-m "not (not integration)"` are respected, while
+    `HVIA_REQUIRE_INTEGRATION=1` always enforces PostgreSQL readiness.
     """
+    require_env = os.environ.get("HVIA_REQUIRE_INTEGRATION") == "1"
     markexpr = (getattr(config.option, "markexpr", "") or "").strip()
-    explicit_integration = (
-        ("integration" in markexpr and "not integration" not in markexpr)
-        or os.environ.get("HVIA_REQUIRE_INTEGRATION") == "1"
+    has_selected_integration = any(
+        item.get_closest_marker("integration") is not None for item in items
     )
-    if not explicit_integration:
+    if not require_env and not (markexpr and has_selected_integration):
         return
 
     if not _pg_is_healthy():

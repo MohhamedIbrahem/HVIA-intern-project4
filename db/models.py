@@ -29,9 +29,8 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy import (
-    Enum as SAEnum,
-)
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -83,13 +82,12 @@ class ShippingStatus(enum.StrEnum):
     CANCELLED = "CANCELLED"
 
 
-def _pg_enum(enum_cls: type[enum.StrEnum], pg_name: str) -> SAEnum:
-    """Create a non-DDL-creating SQLAlchemy Enum bound to an existing PG ENUM name."""
-    return SAEnum(
+def _pg_enum(enum_cls: type[enum.StrEnum], pg_name: str) -> PG_ENUM:
+    """Create a non-DDL-creating PostgreSQL ENUM bound to an existing PG ENUM name."""
+    return PG_ENUM(
         enum_cls,
         name=pg_name,
         values_callable=lambda obj: [item.value for item in obj],
-        native_enum=True,
         create_type=False,
     )
 
@@ -103,10 +101,15 @@ class Base(DeclarativeBase):
     _repr_fields: ClassVar[tuple[str, ...]] = ("id",)
 
     def __repr__(self) -> str:
-        """Render non-sensitive identifying attributes only."""
+        """Render non-sensitive identifying attributes without triggering lazy loads."""
+        state = sa_inspect(self)
+        unloaded = state.unloaded
         parts: list[str] = []
         for attr in self._repr_fields:
-            val = getattr(self, attr, None)
+            if attr in unloaded:
+                parts.append(f"{attr}=<unloaded>")
+                continue
+            val = state.dict.get(attr)
             if isinstance(val, enum.Enum):
                 val = val.value
             parts.append(f"{attr}={val!r}")

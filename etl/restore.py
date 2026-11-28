@@ -192,19 +192,18 @@ def execute_restore(*, db: str | None = None) -> None:
 # ---------------------------------------------------------------------------
 # Step 3: Create raw schema (immutable snapshot)
 # ---------------------------------------------------------------------------
-def _copy_raw_foreign_keys(*, db: str | None = None) -> int:
-    """
-    Replicate all FOREIGN KEY constraints from `public` onto `raw` tables
-    pointing to `raw.<ref_table>` (LIKE ... INCLUDING ALL omits FKs).
-    Returns count of FK constraints added.
-    """
-    fk_sql = """
+def _raw_fk_sql() -> str:
+    """SQL block replicating/repairing `public` FKs onto `raw` tables."""
+    return """
     DO $$
     DECLARE
         r RECORD;
-        fk_def TEXT;
+        expected_fk_def TEXT;
+        existing_fk_def TEXT;
         added_cnt INT := 0;
+        repaired_cnt INT := 0;
     BEGIN
+        PERFORM set_config('search_path', 'public', true);
         FOR r IN
             SELECT
                 c.oid AS con_oid,
@@ -218,35 +217,59 @@ def _copy_raw_foreign_keys(*, db: str | None = None) -> int:
               AND c.contype = 'f'
             ORDER BY cls.relname, c.conname
         LOOP
-            IF NOT EXISTS (
-                SELECT 1
-                FROM pg_constraint rc
-                JOIN pg_class rcls ON rcls.oid = rc.conrelid
-                JOIN pg_namespace rn ON rn.oid = rc.connamespace
-                WHERE rn.nspname = 'raw'
-                  AND rcls.relname = r.tbl_name
-                  AND rc.conname = r.con_name
-            ) THEN
-                -- Rewrite REFERENCES table(...) or REFERENCES public.table(...) -> REFERENCES raw.table(...)
-                fk_def := regexp_replace(
-                    r.con_def,
-                    'REFERENCES (?:public\\.)?([a-zA-Z0-9_"]+)',
-                    'REFERENCES raw.\\1',
-                    'g'
+            -- Rewrite REFERENCES table(...) or REFERENCES public.table(...) -> REFERENCES raw.table(...)
+            expected_fk_def := regexp_replace(
+                r.con_def,
+                'REFERENCES (?:public\\.)?([a-zA-Z0-9_"]+)',
+                'REFERENCES raw.\\1',
+                'g'
+            );
+
+            SELECT pg_get_constraintdef(rc.oid, true)
+            INTO existing_fk_def
+            FROM pg_constraint rc
+            JOIN pg_class rcls ON rcls.oid = rc.conrelid
+            JOIN pg_namespace rn ON rn.oid = rc.connamespace
+            WHERE rn.nspname = 'raw'
+              AND rcls.relname = r.tbl_name
+              AND rc.conname = r.con_name
+              AND rc.contype = 'f';
+
+            IF NOT FOUND THEN
+                EXECUTE format(
+                    'ALTER TABLE raw.%I ADD CONSTRAINT %I %s;',
+                    r.tbl_name,
+                    r.con_name,
+                    expected_fk_def
+                );
+                added_cnt := added_cnt + 1;
+            ELSIF existing_fk_def IS DISTINCT FROM expected_fk_def THEN
+                EXECUTE format(
+                    'ALTER TABLE raw.%I DROP CONSTRAINT %I;',
+                    r.tbl_name,
+                    r.con_name
                 );
                 EXECUTE format(
                     'ALTER TABLE raw.%I ADD CONSTRAINT %I %s;',
                     r.tbl_name,
                     r.con_name,
-                    fk_def
+                    expected_fk_def
                 );
-                added_cnt := added_cnt + 1;
+                repaired_cnt := repaired_cnt + 1;
             END IF;
         END LOOP;
-        RAISE NOTICE 'Added % FK constraints to raw schema', added_cnt;
+        RAISE NOTICE 'Raw FKs: added %, repaired %', added_cnt, repaired_cnt;
     END $$;
     """
-    _psql_stdin(fk_sql, db=db)
+
+
+def _copy_raw_foreign_keys(*, db: str | None = None) -> int:
+    """
+    Replicate and verify all FOREIGN KEY constraints from `public` onto `raw` tables
+    pointing to `raw.<ref_table>` (LIKE ... INCLUDING ALL omits FKs).
+    Returns count of FK constraints in `raw`.
+    """
+    _psql_stdin(_raw_fk_sql(), db=db)
     raw_fk_count = int(
         _psql(
             "SELECT COUNT(*) FROM information_schema.table_constraints "
@@ -258,13 +281,9 @@ def _copy_raw_foreign_keys(*, db: str | None = None) -> int:
     return raw_fk_count
 
 
-def _copy_raw_sequences(*, db: str | None = None) -> int:
-    """
-    Recreate serial sequences inside `raw` and repoint raw column defaults at
-    them, so `raw` does not depend on mutable `public` sequences.
-    Returns the number of raw sequences after the operation.
-    """
-    seq_sql = """
+def _raw_sequence_sql() -> str:
+    """SQL block recreating self-contained `raw` serial sequences with synced state."""
+    return """
     DO $$
     DECLARE
         r RECORD;
@@ -336,7 +355,15 @@ def _copy_raw_sequences(*, db: str | None = None) -> int:
         RAISE NOTICE 'Created % raw sequences', created_cnt;
     END $$;
     """
-    _psql_stdin(seq_sql, db=db)
+
+
+def _copy_raw_sequences(*, db: str | None = None) -> int:
+    """
+    Recreate serial sequences inside `raw` and repoint raw column defaults at
+    them, so `raw` does not depend on mutable `public` sequences.
+    Returns the number of raw sequences after the operation.
+    """
+    _psql_stdin(_raw_sequence_sql(), db=db)
     raw_seq_count = int(
         _psql(
             "SELECT COUNT(*) FROM pg_class c "
@@ -349,23 +376,8 @@ def _copy_raw_sequences(*, db: str | None = None) -> int:
     return raw_seq_count
 
 
-def _enforce_raw_immutability(*, db: str | None = None) -> None:
-    """
-    Lock down the `raw` schema against accidental or unauthorized mutations:
-    1. Create/repair `raw_owner` (NOLOGIN), `amira_readonly` (NOLOGIN group),
-       and the non-superuser application login `hvia_app`.
-    2. Transfer ownership of the `raw` schema, tables, sequences, and trigger
-       function to `raw_owner`.
-    3. Grant SELECT on `public`/`raw` to `amira_readonly`, grant that group to
-       `hvia_app`, and revoke CREATE/INSERT/UPDATE/DELETE/TRUNCATE.
-    4. Install row- and statement-level triggers on all `raw` tables so normal
-       sessions (including table owners) cannot mutate `raw`.
-
-    The triggers are `ENABLE ALWAYS`, so they also fire when
-    `session_replication_role=replica`. A PostgreSQL superuser can still
-    explicitly disable/drop triggers or drop the schema; those operations are
-    reserved for the audited rebuild path (`rebuild_raw_schema(confirm=True)`).
-    """
+def _resolved_role_settings() -> tuple[str, str, str, str]:
+    """Validate role identifiers and return `(app_user, raw_owner, ro_role, app_pwd_literal)`."""
     settings = get_settings()
     app_user = _validate_identifier(settings.postgres_app_user)
     raw_owner = _validate_identifier(RAW_OWNER_ROLE)
@@ -383,9 +395,17 @@ def _enforce_raw_immutability(*, db: str | None = None) -> None:
             "POSTGRES_APP_PASSWORD is required to create the application role. "
             "Set it in .env before running the restore."
         )
-    app_password_literal = _sql_literal(app_password)
+    return app_user, raw_owner, ro_role, _sql_literal(app_password)
 
-    role_sql = f"""
+
+def _raw_immutability_sql(
+    app_user: str,
+    raw_owner: str,
+    ro_role: str,
+    app_password_literal: str,
+) -> str:
+    """Return full SQL enforcing role split, ownership transfer, grants, and ENABLE ALWAYS triggers."""
+    return f"""
     DO $$
     BEGIN
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{raw_owner}') THEN
@@ -405,10 +425,7 @@ def _enforce_raw_immutability(*, db: str | None = None) -> None:
         PASSWORD {app_password_literal};
 
     GRANT {ro_role} TO {app_user};
-    """
-    _psql_stdin(role_sql, db=db)
 
-    ownership_sql = f"""
     ALTER SCHEMA raw OWNER TO {raw_owner};
 
     DO $$
@@ -440,10 +457,7 @@ def _enforce_raw_immutability(*, db: str | None = None) -> None:
             END IF;
         END LOOP;
     END $$;
-    """
-    _psql_stdin(ownership_sql, db=db)
 
-    privilege_sql = f"""
     REVOKE ALL ON SCHEMA raw FROM PUBLIC;
     REVOKE ALL ON SCHEMA raw FROM {app_user};
     REVOKE ALL ON SCHEMA raw FROM {ro_role};
@@ -478,10 +492,7 @@ def _enforce_raw_immutability(*, db: str | None = None) -> None:
     ALTER DEFAULT PRIVILEGES IN SCHEMA raw
         REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLES FROM {ro_role};
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {ro_role};
-    """
-    _psql_stdin(privilege_sql, db=db)
 
-    trigger_sql = f"""
     CREATE OR REPLACE FUNCTION raw.prevent_raw_mutation()
     RETURNS trigger
     LANGUAGE plpgsql
@@ -548,7 +559,24 @@ def _enforce_raw_immutability(*, db: str | None = None) -> None:
         END LOOP;
     END $$;
     """
-    _psql_stdin(trigger_sql, db=db)
+
+
+def _enforce_raw_immutability(*, db: str | None = None) -> None:
+    """
+    Lock down the `raw` schema against accidental or unauthorized mutations:
+    1. Create/repair `raw_owner` (NOLOGIN), `amira_readonly` (NOLOGIN group),
+       and the non-superuser application login `hvia_app`.
+    2. Transfer ownership of the `raw` schema, tables, sequences, and trigger
+       function to `raw_owner`.
+    3. Grant SELECT on `public`/`raw` to `amira_readonly`, grant that group to
+       `hvia_app`, and revoke CREATE/INSERT/UPDATE/DELETE/TRUNCATE.
+    4. Install row- and statement-level `ENABLE ALWAYS` triggers on all `raw` tables.
+    """
+    app_user, raw_owner, ro_role, app_pwd_literal = _resolved_role_settings()
+    _psql_stdin(
+        f"BEGIN;\n{_raw_immutability_sql(app_user, raw_owner, ro_role, app_pwd_literal)}\nCOMMIT;",
+        db=db,
+    )
     logger.info("Raw ownership, read-only grants, and immutability triggers enforced")
 
 
@@ -563,12 +591,33 @@ def ensure_raw_protection(*, db: str | None = None) -> None:
     _enforce_raw_immutability(db=db)
 
 
+def _fetch_public_tables(*, db: str) -> list[str]:
+    """Fetch validated public base table names ordered deterministically."""
+    tables_csv = _psql(
+        "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables "
+        "WHERE schemaname = 'public' AND tablename NOT LIKE 'pg_%';",
+        db=db,
+    )
+    if not tables_csv:
+        raise RuntimeError("No tables found in public schema after restore")
+    return [_validate_identifier(t.strip()) for t in tables_csv.split(",") if t.strip()]
+
+
+def _build_table_copy_sql(tables: list[str]) -> str:
+    """Build DDL + INSERT SQL statements copying each table from `public` to `raw`."""
+    stmts: list[str] = []
+    for table in tables:
+        stmts.append(f"CREATE TABLE raw.{table} (LIKE public.{table} INCLUDING ALL);")
+        stmts.append(f"INSERT INTO raw.{table} SELECT * FROM public.{table};")
+    return "\n".join(stmts)
+
+
 @log_execution("restore.raw_schema")
 def create_raw_schema(*, db: str | None = None) -> None:
     """
     Safely create the `raw` schema and snapshot any missing public tables into it
-    preserving full metadata (PKs, FKs, NOT NULL, defaults, indexes, comments)
-    and self-contained serial sequences.
+    inside a single REPEATABLE READ transaction, preserving full metadata (PKs, FKs,
+    NOT NULL, defaults, indexes, comments) and self-contained serial sequences.
 
     Existing `raw` tables are NEVER dropped or overwritten here; use
     `rebuild_raw_schema(confirm=True)` when an explicit full rebuild is required.
@@ -579,16 +628,7 @@ def create_raw_schema(*, db: str | None = None) -> None:
     logger.info("Ensuring 'raw' schema snapshot in '%s' (non-destructive)", target_db)
     _psql("CREATE SCHEMA IF NOT EXISTS raw;", db=target_db)
 
-    tables_csv = _psql(
-        "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables "
-        "WHERE schemaname = 'public' AND tablename NOT LIKE 'pg_%';",
-        db=target_db,
-    )
-    if not tables_csv:
-        raise RuntimeError("No tables found in public schema after restore")
-
-    tables = [_validate_identifier(t.strip()) for t in tables_csv.split(",") if t.strip()]
-
+    tables = _fetch_public_tables(db=target_db)
     existing_csv = _psql(
         "SELECT COALESCE(string_agg(tablename, ','), '') FROM pg_tables "
         "WHERE schemaname = 'raw';",
@@ -596,18 +636,14 @@ def create_raw_schema(*, db: str | None = None) -> None:
     )
     existing_raw = {t.strip() for t in existing_csv.split(",") if t.strip()}
 
-    created_count = 0
-    for table in tables:
-        if table in existing_raw:
-            logger.debug("raw.%s already exists — preserving immutable table", table)
-            continue
-
-        _psql(f"CREATE TABLE raw.{table} (LIKE public.{table} INCLUDING ALL);", db=target_db)
-        _psql(f"INSERT INTO raw.{table} SELECT * FROM public.{table};", db=target_db)
-        created_count += 1
-
-    if created_count:
-        logger.info("Created %d new tables in 'raw' schema", created_count)
+    missing_tables = [table for table in tables if table not in existing_raw]
+    if missing_tables:
+        copy_sql = _build_table_copy_sql(missing_tables)
+        _psql_stdin(
+            f"BEGIN ISOLATION LEVEL REPEATABLE READ;\n{copy_sql}\nCOMMIT;",
+            db=target_db,
+        )
+        logger.info("Created %d new tables in 'raw' schema (REPEATABLE READ)", len(missing_tables))
     else:
         logger.info("All %d 'raw' tables already exist — none dropped or modified", len(tables))
 
@@ -618,7 +654,8 @@ def create_raw_schema(*, db: str | None = None) -> None:
 @log_execution("restore.rebuild_raw")
 def rebuild_raw_schema(*, confirm: bool = False, db: str | None = None) -> None:
     """
-    Explicitly drop and rebuild the `raw` schema from `public`.
+    Atomically drop and rebuild the `raw` schema from `public` inside a single
+    REPEATABLE READ transaction so failure leaves the previous snapshot intact.
     Requires `confirm=True` so callers cannot accidentally wipe `raw`.
     """
     if not confirm:
@@ -630,8 +667,21 @@ def rebuild_raw_schema(*, confirm: bool = False, db: str | None = None) -> None:
     target_db = db or settings.postgres_db
     logger.warning("Explicit rebuild of 'raw' schema confirmed in '%s'", target_db)
 
-    _psql("DROP SCHEMA IF EXISTS raw CASCADE;", db=target_db)
-    create_raw_schema(db=target_db)
+    tables = _fetch_public_tables(db=target_db)
+    app_user, raw_owner, ro_role, app_pwd_literal = _resolved_role_settings()
+    rebuild_sql = "\n".join(
+        [
+            "BEGIN ISOLATION LEVEL REPEATABLE READ;",
+            "DROP SCHEMA IF EXISTS raw CASCADE;",
+            "CREATE SCHEMA raw;",
+            _build_table_copy_sql(tables),
+            _raw_fk_sql(),
+            _raw_sequence_sql(),
+            _raw_immutability_sql(app_user, raw_owner, ro_role, app_pwd_literal),
+            "COMMIT;",
+        ]
+    )
+    _psql_stdin(rebuild_sql, db=target_db)
 
 
 # ---------------------------------------------------------------------------
@@ -843,8 +893,55 @@ def verify_restore(*, db: str | None = None) -> dict:
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'raw' AND t.tgname = 'trg_raw_immutable_stmt'
           AND t.tgenabled = 'A' AND NOT t.tgisinternal;
+
+    SELECT 'FK_DEF_MISMATCH=' || COALESCE((
+        SELECT string_agg(COALESCE(p.k, r.k), ',')
+        FROM (
+            SELECT
+                cls.relname || '.' || c.conname AS k,
+                regexp_replace(
+                    pg_get_constraintdef(c.oid, true),
+                    'REFERENCES (?:public\\.)?([a-zA-Z0-9_"]+)',
+                    'REFERENCES raw.\\1',
+                    'g'
+                ) AS def
+            FROM pg_constraint c
+            JOIN pg_class cls ON cls.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = c.connamespace
+            WHERE n.nspname = 'public' AND c.contype = 'f'
+        ) p
+        FULL OUTER JOIN (
+            SELECT
+                cls.relname || '.' || c.conname AS k,
+                pg_get_constraintdef(c.oid, true) AS def
+            FROM pg_constraint c
+            JOIN pg_class cls ON cls.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = c.connamespace
+            WHERE n.nspname = 'raw' AND c.contype = 'f'
+        ) r USING (k)
+        WHERE p.def IS DISTINCT FROM r.def
+    ), '');
+
+    SELECT 'DEFAULT_DEF_MISMATCH=' || COALESCE((
+        SELECT string_agg(COALESCE(p.k, r.k), ',')
+        FROM (
+            SELECT
+                table_name || '.' || column_name AS k,
+                regexp_replace(COALESCE(column_default, ''), '"?(?:public|raw)"?\\.', '', 'g') AS def
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+        ) p
+        FULL OUTER JOIN (
+            SELECT
+                table_name || '.' || column_name AS k,
+                regexp_replace(COALESCE(column_default, ''), '"?(?:public|raw)"?\\.', '', 'g') AS def
+            FROM information_schema.columns
+            WHERE table_schema = 'raw'
+        ) r USING (k)
+        WHERE p.def IS DISTINCT FROM r.def
+    ), '');
     """
-    raw_out = _psql_stdin(verify_sql, db=db)
+    raw_out = _psql_stdin(f"SET search_path TO public;\n{verify_sql}", db=db)
     kv: dict[str, str] = {}
     for line in raw_out.splitlines():
         if "=" in line:
@@ -855,6 +952,8 @@ def verify_restore(*, db: str | None = None) -> dict:
     raw_tables = {t for t in kv.get("RAW_TABLES", "").split(",") if t}
     found_enums = {e for e in kv.get("ENUMS", "").split(",") if e}
     row_mismatch_str = kv.get("ROW_MISMATCH", "")
+    fk_def_mismatch_str = kv.get("FK_DEF_MISMATCH", "")
+    default_def_mismatch_str = kv.get("DEFAULT_DEF_MISMATCH", "")
 
     pub_pks = int(kv.get("PUBLIC_PKS", 0))
     raw_pks = int(kv.get("RAW_PKS", 0))
@@ -888,6 +987,8 @@ def verify_restore(*, db: str | None = None) -> dict:
         and pub_unique == raw_unique
         and pub_checks == raw_checks
         and pub_seq == raw_seq
+        and fk_def_mismatch_str == ""
+        and default_def_mismatch_str == ""
     )
 
     security_match = (
@@ -925,6 +1026,10 @@ def verify_restore(*, db: str | None = None) -> dict:
         "enum_match": found_enums == EXPECTED_ENUM_TYPES,
         "row_counts_match": row_mismatch_str == "",
         "row_mismatches": [m for m in row_mismatch_str.split(",") if m],
+        "fk_definitions_match": fk_def_mismatch_str == "",
+        "fk_definition_mismatches": [m for m in fk_def_mismatch_str.split(",") if m],
+        "default_definitions_match": default_def_mismatch_str == "",
+        "default_definition_mismatches": [m for m in default_def_mismatch_str.split(",") if m],
         "public_pk_count": pub_pks,
         "raw_pk_count": raw_pks,
         "public_fk_count": pub_fks,

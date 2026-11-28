@@ -39,20 +39,22 @@ class MockOllamaController:
             ]
         }
     )
+    default_text: str | None = None
     queued_responses: list[str | dict[str, Any]] = field(default_factory=list)
     calls: list[dict[str, Any]] = field(default_factory=list)
 
     def set_response(self, payload: dict[str, Any] | str) -> None:
-        """Configure a deterministic response for subsequent calls."""
+        """Configure a persistent deterministic response for subsequent calls."""
         self.mode = "ok"
+        self.queued_responses.clear()
         if isinstance(payload, str):
-            self.queued_responses = [payload]
+            self.default_text = payload
         else:
             self.default_payload = payload
-            self.queued_responses.clear()
+            self.default_text = None
 
     def queue_responses(self, *payloads: dict[str, Any] | str) -> None:
-        """Queue sequential responses (first in, first out)."""
+        """Queue one-shot sequential responses (first in, first out)."""
         self.mode = "ok"
         self.queued_responses = list(payloads)
 
@@ -81,6 +83,9 @@ class MockOllamaController:
         if self.queued_responses:
             nxt = self.queued_responses.pop(0)
             return nxt if isinstance(nxt, str) else json.dumps(nxt, ensure_ascii=False)
+
+        if self.default_text is not None:
+            return self.default_text
 
         return json.dumps(self.default_payload, ensure_ascii=False)
 
