@@ -297,3 +297,360 @@ class TestInspectorIntegration:
         md_content = written_md.read_text(encoding="utf-8")
         assert "!DISABLED_NON_HASH!" not in md_content
         assert "@example.invalid" not in md_content
+
+
+def _probe_col(
+    name: str,
+    *,
+    pos: int = 1,
+    data_type: str = "character varying",
+    formatted_type: str | None = None,
+    udt_name: str = "varchar",
+) -> object:
+    from db.inspector import ColumnMetadata
+
+    return ColumnMetadata(
+        name=name,
+        ordinal_position=pos,
+        data_type=data_type,
+        formatted_type=formatted_type or data_type,
+        udt_name=udt_name,
+        is_nullable=False,
+    )
+
+
+def test_include_partial_and_invalid_indexes_in_weak_constraints():
+    from db.inspector import (
+        ForeignKeyMetadata,
+        IndexMetadata,
+        TableMetadata,
+        detect_weak_constraints,
+    )
+
+    tables = {
+        "customers": TableMetadata(
+            name="customers",
+            row_count=10,
+            column_count=2,
+            is_empty=False,
+            columns=[
+                _probe_col("id", pos=1, data_type="integer", udt_name="int4"),
+                _probe_col("email", pos=2),
+                _probe_col("phone", pos=3),
+                _probe_col("mobile", pos=4),
+            ],
+            primary_key=["id"],
+            indexes=[
+                # INCLUDE column must not prevent uniqueness on `email`
+                IndexMetadata(
+                    name="uq_cust_email_inc",
+                    columns=["email", "phone"],
+                    key_columns=["email"],
+                    is_unique=True,
+                    is_primary=False,
+                    is_valid=True,
+                    predicate=None,
+                    access_method="btree",
+                    definition="CREATE UNIQUE INDEX uq_cust_email_inc ON customers (email) INCLUDE (phone)",
+                ),
+                # Partial unique index must NOT satisfy table-wide uniqueness on `phone`
+                IndexMetadata(
+                    name="uq_cust_phone_partial",
+                    columns=["phone"],
+                    key_columns=["phone"],
+                    is_unique=True,
+                    is_primary=False,
+                    is_valid=True,
+                    predicate="(email IS NOT NULL)",
+                    access_method="btree",
+                    definition="CREATE UNIQUE INDEX uq_cust_phone_partial ON customers (phone) WHERE (email IS NOT NULL)",
+                ),
+                # Invalid unique index must NOT satisfy uniqueness on `mobile`
+                IndexMetadata(
+                    name="uq_cust_mobile_invalid",
+                    columns=["mobile"],
+                    key_columns=["mobile"],
+                    is_unique=True,
+                    is_primary=False,
+                    is_valid=False,
+                    predicate=None,
+                    access_method="btree",
+                    definition="CREATE UNIQUE INDEX uq_cust_mobile_invalid ON customers (mobile)",
+                ),
+            ],
+        ),
+        "orders": TableMetadata(
+            name="orders",
+            row_count=5,
+            column_count=3,
+            is_empty=False,
+            columns=[
+                _probe_col("id", pos=1, data_type="integer", udt_name="int4"),
+                _probe_col("customer_id", pos=2, data_type="integer", udt_name="int4"),
+                _probe_col("alt_customer_id", pos=3, data_type="integer", udt_name="int4"),
+            ],
+            primary_key=["id"],
+            foreign_keys=[
+                ForeignKeyMetadata(
+                    constraint_name="fk_orders_cust",
+                    columns=["customer_id"],
+                    referred_schema="raw",
+                    referred_table="customers",
+                    referred_columns=["id"],
+                    on_update="NO ACTION",
+                    on_delete="NO ACTION",
+                ),
+                ForeignKeyMetadata(
+                    constraint_name="fk_orders_alt_cust",
+                    columns=["alt_customer_id"],
+                    referred_schema="raw",
+                    referred_table="customers",
+                    referred_columns=["id"],
+                    on_update="NO ACTION",
+                    on_delete="NO ACTION",
+                ),
+            ],
+            indexes=[
+                # INCLUDE `customer_id` must NOT satisfy FK index check
+                IndexMetadata(
+                    name="ix_orders_note_inc_cust",
+                    columns=["id", "customer_id"],
+                    key_columns=["id"],
+                    is_unique=False,
+                    is_primary=False,
+                    is_valid=True,
+                    access_method="btree",
+                    definition="CREATE INDEX ix_orders_note_inc_cust ON orders (id) INCLUDE (customer_id)",
+                ),
+                # Invalid index on `alt_customer_id` must NOT satisfy FK index check
+                IndexMetadata(
+                    name="ix_orders_alt_cust_invalid",
+                    columns=["alt_customer_id"],
+                    key_columns=["alt_customer_id"],
+                    is_unique=False,
+                    is_primary=False,
+                    is_valid=False,
+                    access_method="btree",
+                    definition="CREATE INDEX ix_orders_alt_cust_invalid ON orders (alt_customer_id)",
+                ),
+            ],
+        ),
+    }
+
+    findings = detect_weak_constraints(tables, schema_name="raw")
+    pairs = {(f.finding_type, f.table, f.column) for f in findings}
+
+    assert ("non_unique_identifier", "customers", "email") not in pairs
+    assert ("non_unique_identifier", "customers", "phone") in pairs
+    assert ("non_unique_identifier", "customers", "mobile") in pairs
+    assert ("unindexed_foreign_key", "orders", "customer_id") in pairs
+    assert ("unindexed_foreign_key", "orders", "alt_customer_id") in pairs
+
+
+def test_check_constraint_column_scoping_for_categorical_text():
+    from db.inspector import (
+        CheckConstraintMetadata,
+        TableMetadata,
+        detect_weak_constraints,
+    )
+
+    tables = {
+        "shipments": TableMetadata(
+            name="shipments",
+            row_count=12,
+            column_count=4,
+            is_empty=False,
+            columns=[
+                _probe_col("id", pos=1, data_type="integer", udt_name="int4"),
+                _probe_col("amount", pos=2, data_type="numeric", udt_name="numeric"),
+                _probe_col("status", pos=3),
+                _probe_col("channel", pos=4),
+            ],
+            primary_key=["id"],
+            check_constraints=[
+                CheckConstraintMetadata(
+                    constraint_name="ck_shipments_amount",
+                    definition="CHECK ((amount >= (0)::numeric))",
+                    columns=["amount"],
+                ),
+                CheckConstraintMetadata(
+                    constraint_name="ck_shipments_status",
+                    definition="CHECK ((status = ANY (ARRAY['open'::text, 'closed'::text])))",
+                    columns=["status"],
+                ),
+            ],
+        ),
+        "legacy_no_conkey": TableMetadata(
+            name="legacy_no_conkey",
+            row_count=3,
+            column_count=3,
+            is_empty=False,
+            columns=[
+                _probe_col("id", pos=1, data_type="integer", udt_name="int4"),
+                _probe_col("status", pos=2),
+                _probe_col("kind", pos=3),
+            ],
+            primary_key=["id"],
+            check_constraints=[
+                CheckConstraintMetadata(
+                    constraint_name="ck_legacy_status",
+                    definition="CHECK (status IN ('a', 'b'))",
+                ),
+            ],
+        ),
+    }
+
+    findings = detect_weak_constraints(tables, schema_name="raw")
+    cat_cols = {(f.table, f.column) for f in findings if f.finding_type == "unconstrained_categorical_text"}
+
+    assert ("shipments", "status") not in cat_cols
+    assert ("shipments", "channel") in cat_cols
+    assert ("legacy_no_conkey", "status") not in cat_cols
+    assert ("legacy_no_conkey", "kind") in cat_cols
+
+
+def test_cross_schema_fk_graph_and_markdown_anchor_links():
+    from db.inspector import (
+        ForeignKeyMetadata,
+        SchemaMetadata,
+        TableMetadata,
+        _build_fk_graphs,
+        detect_weak_constraints,
+        render_schema_markdown,
+    )
+
+    tables = {
+        "approval_requests": TableMetadata(
+            name="approval_requests",
+            row_count=5,
+            column_count=2,
+            is_empty=False,
+            columns=[
+                _probe_col("id", pos=1, data_type="integer", udt_name="int4"),
+                _probe_col("user_id", pos=2, data_type="integer", udt_name="int4"),
+            ],
+            primary_key=["id"],
+            foreign_keys=[
+                ForeignKeyMetadata(
+                    constraint_name="fk_req_ext_user",
+                    columns=["user_id"],
+                    referred_schema="public",
+                    referred_table="users",
+                    referred_columns=["id"],
+                    on_update="NO ACTION",
+                    on_delete="NO ACTION",
+                )
+            ],
+        ),
+        "users": TableMetadata(
+            name="users",
+            row_count=0,
+            column_count=1,
+            is_empty=True,
+            columns=[_probe_col("id", pos=1, data_type="integer", udt_name="int4")],
+            primary_key=["id"],
+        ),
+    }
+
+    fk_graph, reverse_fk_graph = _build_fk_graphs(tables, schema_name="analytics")
+    assert fk_graph["approval_requests"] == ["public.users"]
+    assert reverse_fk_graph["users"] == []
+    assert reverse_fk_graph["public.users"] == ["approval_requests"]
+
+    findings = detect_weak_constraints(tables, schema_name="analytics")
+    assert not any(f.finding_type == "fk_to_empty_reference_table" for f in findings)
+
+    md = render_schema_markdown(
+        SchemaMetadata(
+            schema_name="analytics",
+            table_count=2,
+            populated_table_count=1,
+            empty_table_count=1,
+            empty_tables=["users"],
+            total_rows=5,
+            tables=tables,
+            fk_graph=fk_graph,
+            reverse_fk_graph=reverse_fk_graph,
+            weak_constraints=findings,
+        )
+    )
+    assert "[`approval_requests`](#table-approval_requests)" in md
+    assert "#table-approval-requests" not in md
+    assert 'approval_requests --> public_users["public.users"]' in md
+
+
+@pytest.mark.integration
+def test_postgres_catalog_handles_array_enums_include_partial_checks_and_cross_schema_fk(
+    db_session,
+):
+    from sqlalchemy import text
+
+    from db.inspector import inspect_schema
+
+    db_session.execute(text("CREATE TYPE public._probe_tag_enum AS ENUM ('alpha', 'beta')"))
+    db_session.execute(text("CREATE TABLE public._probe_ref (id integer PRIMARY KEY)"))
+    db_session.execute(text("CREATE SCHEMA IF NOT EXISTS staging"))
+    db_session.execute(text("CREATE TABLE staging._probe_ref (id integer PRIMARY KEY)"))
+    db_session.execute(
+        text(
+            """
+            CREATE TABLE staging._probe_orders (
+                id integer PRIMARY KEY,
+                ref_id integer NOT NULL REFERENCES public._probe_ref(id),
+                code varchar(32) NOT NULL,
+                note varchar(64) NOT NULL,
+                email varchar(120) NOT NULL,
+                is_active boolean NOT NULL DEFAULT true,
+                status varchar(24) NOT NULL,
+                channel varchar(24) NOT NULL,
+                tags public._probe_tag_enum[] NOT NULL,
+                CONSTRAINT _probe_chk_status CHECK (status IN ('open', 'closed'))
+            )
+            """
+        )
+    )
+    db_session.execute(
+        text(
+            "CREATE UNIQUE INDEX _probe_uq_code_inc ON staging._probe_orders (code) INCLUDE (note)"
+        )
+    )
+    db_session.execute(
+        text(
+            "CREATE UNIQUE INDEX _probe_uq_email_active ON staging._probe_orders (email) WHERE is_active"
+        )
+    )
+
+    meta = inspect_schema(db_session, schema="staging")
+
+    enum_map = {e.name: e for e in meta.enums}
+    assert "_probe_tag_enum" in enum_map
+    assert enum_map["_probe_tag_enum"].schema_name == "public"
+    assert enum_map["_probe_tag_enum"].labels == ["alpha", "beta"]
+
+    tbl = meta.tables["_probe_orders"]
+    idx_by_name = {idx.name: idx for idx in tbl.indexes}
+    assert idx_by_name["_probe_uq_code_inc"].key_columns == ["code"]
+    assert idx_by_name["_probe_uq_code_inc"].columns == ["code", "note"]
+    assert idx_by_name["_probe_uq_code_inc"].predicate is None
+    assert idx_by_name["_probe_uq_code_inc"].is_valid is True
+
+    assert idx_by_name["_probe_uq_email_active"].predicate is not None
+    assert "is_active" in idx_by_name["_probe_uq_email_active"].predicate
+
+    uq_by_name = {uq.name: uq for uq in tbl.unique_constraints}
+    assert "_probe_uq_code_inc" in uq_by_name
+    assert uq_by_name["_probe_uq_code_inc"].columns == ["code"]
+    assert "_probe_uq_email_active" not in uq_by_name
+
+    chk_by_name = {chk.constraint_name: chk for chk in tbl.check_constraints}
+    assert chk_by_name["_probe_chk_status"].columns == ["status"]
+
+    finding_pairs = {(f.finding_type, f.column) for f in meta.weak_constraints if f.table == "_probe_orders"}
+    assert ("non_unique_identifier", "email") in finding_pairs
+    assert ("unconstrained_categorical_text", "status") not in finding_pairs
+    assert ("unconstrained_categorical_text", "channel") in finding_pairs
+    assert ("fk_to_empty_reference_table", "ref_id") not in finding_pairs
+
+    assert meta.fk_graph["_probe_orders"] == ["public._probe_ref"]
+    assert meta.reverse_fk_graph["public._probe_ref"] == ["_probe_orders"]
+    assert meta.reverse_fk_graph["_probe_ref"] == []

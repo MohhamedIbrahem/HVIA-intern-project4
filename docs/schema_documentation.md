@@ -1,6 +1,6 @@
 # PostgreSQL Schema Documentation (`raw`)
 
-*Generated programmatically by `db/inspector.py` on `2026-11-28T14:27:56.889701+00:00` — catalog metadata only, zero business records.*
+*Generated programmatically by `db/inspector.py` on `2026-11-28T14:47:26.891401+00:00` — catalog metadata only, zero business records.*
 
 ## Overview
 
@@ -29,47 +29,47 @@
 
 | Table | Rows | Columns | PK | FKs | Uniques | Checks | Indexes | Empty? |
 |---|---:|---:|---|---:|---:|---:|---:|---|
-| [`approval_requests`](#table-approval-requests) | 0 | 11 | `id` | 2 | 0 | 0 | 3 | Yes |
-| [`audit_logs`](#table-audit-logs) | 2,297 | 7 | `id` | 1 | 0 | 0 | 6 | No |
-| [`backup_records`](#table-backup-records) | 3 | 5 | `id` | 1 | 0 | 0 | 1 | No |
+| [`approval_requests`](#table-approval_requests) | 0 | 11 | `id` | 2 | 0 | 0 | 3 | Yes |
+| [`audit_logs`](#table-audit_logs) | 2,297 | 7 | `id` | 1 | 0 | 0 | 6 | No |
+| [`backup_records`](#table-backup_records) | 3 | 5 | `id` | 1 | 0 | 0 | 1 | No |
 | [`branches`](#table-branches) | 2 | 8 | `id` | 0 | 1 | 0 | 2 | No |
-| [`business_rules`](#table-business-rules) | 6 | 5 | `id` | 1 | 1 | 0 | 2 | No |
+| [`business_rules`](#table-business_rules) | 6 | 5 | `id` | 1 | 1 | 0 | 2 | No |
 | [`categories`](#table-categories) | 0 | 6 | `id` | 0 | 1 | 0 | 2 | Yes |
-| [`customer_addresses`](#table-customer-addresses) | 330 | 5 | `id` | 1 | 0 | 0 | 2 | No |
+| [`customer_addresses`](#table-customer_addresses) | 330 | 5 | `id` | 1 | 0 | 0 | 2 | No |
 | [`customers`](#table-customers) | 335 | 8 | `id` | 0 | 0 | 0 | 3 | No |
 | [`expenses`](#table-expenses) | 363 | 8 | `id` | 2 | 0 | 0 | 6 | No |
-| [`importer_credit_payments`](#table-importer-credit-payments) | 0 | 7 | `id` | 2 | 0 | 0 | 4 | Yes |
-| [`importer_credits`](#table-importer-credits) | 0 | 10 | `id` | 2 | 0 | 0 | 4 | Yes |
-| [`inventory_counts`](#table-inventory-counts) | 0 | 9 | `id` | 3 | 0 | 0 | 5 | Yes |
-| [`inventory_locations`](#table-inventory-locations) | 3 | 7 | `id` | 1 | 2 | 0 | 5 | No |
-| [`inventory_movements`](#table-inventory-movements) | 0 | 11 | `id` | 3 | 0 | 0 | 8 | Yes |
-| [`inventory_stocks`](#table-inventory-stocks) | 0 | 7 | `id` | 2 | 1 | 0 | 4 | Yes |
-| [`inventory_transfers`](#table-inventory-transfers) | 0 | 9 | `id` | 4 | 1 | 0 | 7 | Yes |
-| [`invoice_items`](#table-invoice-items) | 1,213 | 17 | `id` | 3 | 0 | 0 | 4 | No |
-| [`invoice_versions`](#table-invoice-versions) | 19 | 7 | `id` | 2 | 0 | 0 | 2 | No |
+| [`importer_credit_payments`](#table-importer_credit_payments) | 0 | 7 | `id` | 2 | 0 | 0 | 4 | Yes |
+| [`importer_credits`](#table-importer_credits) | 0 | 10 | `id` | 2 | 0 | 0 | 4 | Yes |
+| [`inventory_counts`](#table-inventory_counts) | 0 | 9 | `id` | 3 | 0 | 0 | 5 | Yes |
+| [`inventory_locations`](#table-inventory_locations) | 3 | 7 | `id` | 1 | 2 | 0 | 5 | No |
+| [`inventory_movements`](#table-inventory_movements) | 0 | 11 | `id` | 3 | 0 | 0 | 8 | Yes |
+| [`inventory_stocks`](#table-inventory_stocks) | 0 | 7 | `id` | 2 | 1 | 0 | 4 | Yes |
+| [`inventory_transfers`](#table-inventory_transfers) | 0 | 9 | `id` | 4 | 1 | 0 | 7 | Yes |
+| [`invoice_items`](#table-invoice_items) | 1,213 | 17 | `id` | 3 | 0 | 0 | 4 | No |
+| [`invoice_versions`](#table-invoice_versions) | 19 | 7 | `id` | 2 | 0 | 0 | 2 | No |
 | [`invoices`](#table-invoices) | 409 | 36 | `id` | 6 | 1 | 0 | 14 | No |
-| [`manual_product_suggestions`](#table-manual-product-suggestions) | 1,241 | 12 | `id` | 5 | 0 | 0 | 5 | No |
-| [`nexus_files`](#table-nexus-files) | 15 | 7 | `id` | 1 | 0 | 0 | 3 | No |
-| [`nexus_messages`](#table-nexus-messages) | 235 | 6 | `id` | 1 | 0 | 0 | 3 | No |
-| [`nexus_records`](#table-nexus-records) | 18 | 9 | `id` | 1 | 0 | 0 | 5 | No |
-| [`nexus_sessions`](#table-nexus-sessions) | 40 | 11 | `id` | 1 | 0 | 0 | 5 | No |
+| [`manual_product_suggestions`](#table-manual_product_suggestions) | 1,241 | 12 | `id` | 5 | 0 | 0 | 5 | No |
+| [`nexus_files`](#table-nexus_files) | 15 | 7 | `id` | 1 | 0 | 0 | 3 | No |
+| [`nexus_messages`](#table-nexus_messages) | 235 | 6 | `id` | 1 | 0 | 0 | 3 | No |
+| [`nexus_records`](#table-nexus_records) | 18 | 9 | `id` | 1 | 0 | 0 | 5 | No |
+| [`nexus_sessions`](#table-nexus_sessions) | 40 | 11 | `id` | 1 | 0 | 0 | 5 | No |
 | [`notifications`](#table-notifications) | 1,716 | 10 | `id` | 1 | 0 | 0 | 3 | No |
-| [`partner_transactions`](#table-partner-transactions) | 79 | 10 | `id` | 3 | 0 | 0 | 7 | No |
+| [`partner_transactions`](#table-partner_transactions) | 79 | 10 | `id` | 3 | 0 | 0 | 7 | No |
 | [`partners`](#table-partners) | 3 | 9 | `id` | 0 | 0 | 0 | 4 | No |
-| [`payment_proofs`](#table-payment-proofs) | 0 | 8 | `id` | 3 | 0 | 0 | 4 | Yes |
+| [`payment_proofs`](#table-payment_proofs) | 0 | 8 | `id` | 3 | 0 | 0 | 4 | Yes |
 | [`payments`](#table-payments) | 571 | 8 | `id` | 2 | 1 | 0 | 4 | No |
 | [`products`](#table-products) | 461 | 16 | `id` | 1 | 1 | 0 | 5 | No |
 | [`refunds`](#table-refunds) | 0 | 8 | `id` | 2 | 0 | 0 | 3 | Yes |
-| [`report_runs`](#table-report-runs) | 0 | 7 | `id` | 1 | 0 | 0 | 1 | Yes |
-| [`sales_people`](#table-sales-people) | 6 | 7 | `id` | 1 | 0 | 0 | 3 | No |
-| [`sales_targets`](#table-sales-targets) | 0 | 5 | `id` | 1 | 1 | 0 | 4 | Yes |
-| [`scheduled_reports`](#table-scheduled-reports) | 0 | 8 | `id` | 0 | 0 | 0 | 1 | Yes |
-| [`supplier_importers`](#table-supplier-importers) | 3 | 10 | `id` | 1 | 1 | 0 | 5 | No |
-| [`supplier_payments`](#table-supplier-payments) | 0 | 8 | `id` | 2 | 1 | 0 | 5 | Yes |
-| [`supplier_purchase_items`](#table-supplier-purchase-items) | 0 | 6 | `id` | 1 | 0 | 0 | 3 | Yes |
-| [`supplier_purchases`](#table-supplier-purchases) | 0 | 12 | `id` | 3 | 1 | 0 | 6 | Yes |
-| [`system_settings`](#table-system-settings) | 0 | 4 | `id` | 0 | 1 | 0 | 2 | Yes |
-| [`treasury_additions`](#table-treasury-additions) | 115 | 8 | `id` | 2 | 0 | 0 | 6 | No |
+| [`report_runs`](#table-report_runs) | 0 | 7 | `id` | 1 | 0 | 0 | 1 | Yes |
+| [`sales_people`](#table-sales_people) | 6 | 7 | `id` | 1 | 0 | 0 | 3 | No |
+| [`sales_targets`](#table-sales_targets) | 0 | 5 | `id` | 1 | 1 | 0 | 4 | Yes |
+| [`scheduled_reports`](#table-scheduled_reports) | 0 | 8 | `id` | 0 | 0 | 0 | 1 | Yes |
+| [`supplier_importers`](#table-supplier_importers) | 3 | 10 | `id` | 1 | 1 | 0 | 5 | No |
+| [`supplier_payments`](#table-supplier_payments) | 0 | 8 | `id` | 2 | 1 | 0 | 5 | Yes |
+| [`supplier_purchase_items`](#table-supplier_purchase_items) | 0 | 6 | `id` | 1 | 0 | 0 | 3 | Yes |
+| [`supplier_purchases`](#table-supplier_purchases) | 0 | 12 | `id` | 3 | 1 | 0 | 6 | Yes |
+| [`system_settings`](#table-system_settings) | 0 | 4 | `id` | 0 | 1 | 0 | 2 | Yes |
+| [`treasury_additions`](#table-treasury_additions) | 115 | 8 | `id` | 2 | 0 | 0 | 6 | No |
 | [`users`](#table-users) | 9 | 19 | `id` | 1 | 1 | 0 | 5 | No |
 
 ## Foreign-Key Dependency Graph

@@ -14,6 +14,9 @@ Exports:
 from __future__ import annotations
 
 import argparse
+import os
+import re
+import tempfile
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -89,6 +92,7 @@ class CheckConstraintMetadata(BaseModel):
 
     constraint_name: str
     definition: str
+    columns: list[str] = Field(default_factory=list)
 
 
 class IndexMetadata(BaseModel):
@@ -96,10 +100,18 @@ class IndexMetadata(BaseModel):
 
     name: str
     columns: list[str]
+    key_columns: list[str] | None = None
     is_unique: bool
     is_primary: bool
+    is_valid: bool = True
+    predicate: str | None = None
     access_method: str
     definition: str
+
+    @property
+    def effective_key_columns(self) -> list[str]:
+        """Return index key columns (excluding PostgreSQL `INCLUDE` columns)."""
+        return self.key_columns if self.key_columns is not None else self.columns
 
 
 class TableMetadata(BaseModel):
@@ -262,14 +274,16 @@ def _fetch_enums(session: Session, schema: str) -> list[EnumMetadata]:
             WHERE t.typtype = 'e'
               AND (
                   tn.nspname = :schema
-                  OR t.oid IN (
-                      SELECT a.atttypid
+                  OR EXISTS (
+                      SELECT 1
                       FROM pg_attribute a
                       JOIN pg_class c ON c.oid = a.attrelid
                       JOIN pg_namespace cn ON cn.oid = c.relnamespace
                       WHERE cn.nspname = :schema
+                        AND c.relkind IN ('r', 'p')
                         AND a.attnum > 0
                         AND NOT a.attisdropped
+                        AND a.atttypid IN (t.oid, t.typarray)
                   )
               )
             ORDER BY tn.nspname, t.typname, e.enumsortorder
@@ -369,6 +383,7 @@ def _fetch_constraints(
                 CheckConstraintMetadata(
                     constraint_name=row.constraint_name,
                     definition=row.condef,
+                    columns=cols,
                 )
             )
 
@@ -385,8 +400,17 @@ def _fetch_indexes(session: Session, schema: str) -> dict[str, list[IndexMetadat
                 icls.relname AS index_name,
                 ix.indisunique AS is_unique,
                 ix.indisprimary AS is_primary,
+                ix.indisvalid AS is_valid,
                 am.amname AS access_method,
                 pg_get_indexdef(ix.indexrelid) AS index_def,
+                pg_get_expr(ix.indpred, ix.indrelid) AS index_predicate,
+                ARRAY(
+                    SELECT COALESCE(a.attname, pg_get_indexdef(ix.indexrelid, k.ord::int, true))
+                    FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord)
+                    LEFT JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = k.attnum
+                    WHERE k.ord <= ix.indnkeyatts
+                    ORDER BY k.ord
+                ) AS key_cols,
                 ARRAY(
                     SELECT COALESCE(a.attname, pg_get_indexdef(ix.indexrelid, k.ord::int, true))
                     FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord)
@@ -412,8 +436,11 @@ def _fetch_indexes(session: Session, schema: str) -> dict[str, list[IndexMetadat
             IndexMetadata(
                 name=row.index_name,
                 columns=list(row.index_cols or []),
+                key_columns=list(row.key_cols or []),
                 is_unique=bool(row.is_unique),
                 is_primary=bool(row.is_primary),
+                is_valid=bool(row.is_valid),
+                predicate=row.index_predicate,
                 access_method=row.access_method,
                 definition=row.index_def,
             )
@@ -424,15 +451,38 @@ def _fetch_indexes(session: Session, schema: str) -> dict[str, list[IndexMetadat
 # ---------------------------------------------------------------------------
 # Graph & Weak-Constraint Analysis (Purely Metadata-Based)
 # ---------------------------------------------------------------------------
+def _format_fk_target(fk: ForeignKeyMetadata, schema_name: str | None) -> str:
+    """Return bare table name for local FKs and `schema.table` for external FKs."""
+    if not fk.referred_table:
+        return ""
+    if schema_name is not None and fk.referred_schema != schema_name:
+        return f"{fk.referred_schema}.{fk.referred_table}"
+    return fk.referred_table
+
+
+def _check_covers_column(chk: CheckConstraintMetadata, col_name: str) -> bool:
+    """Return True when `chk` covers `col_name` via catalog columns or definition text."""
+    if chk.columns:
+        return col_name in chk.columns
+    return bool(re.search(rf"\b{re.escape(col_name)}\b", chk.definition))
+
+
 def _build_fk_graphs(
     tables: dict[str, TableMetadata],
+    schema_name: str | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """Compute sorted `table -> parent_tables` and `parent -> child_tables` graphs."""
     fk_graph: dict[str, list[str]] = {}
     reverse_acc: dict[str, set[str]] = {tbl: set() for tbl in tables}
 
     for tbl_name in sorted(tables):
-        parents = sorted({fk.referred_table for fk in tables[tbl_name].foreign_keys if fk.referred_table})
+        parents = sorted(
+            {
+                target
+                for fk in tables[tbl_name].foreign_keys
+                if (target := _format_fk_target(fk, schema_name))
+            }
+        )
         fk_graph[tbl_name] = parents
         for parent in parents:
             reverse_acc.setdefault(parent, set()).add(tbl_name)
@@ -441,7 +491,10 @@ def _build_fk_graphs(
     return fk_graph, reverse_fk_graph
 
 
-def detect_weak_constraints(tables: dict[str, TableMetadata]) -> list[WeakConstraintFinding]:
+def detect_weak_constraints(
+    tables: dict[str, TableMetadata],
+    schema_name: str | None = None,
+) -> list[WeakConstraintFinding]:
     """
     Analyze table structures for missing/weak constraints without querying data:
     - Non-unique phone/email/mobile identifier columns (e.g. customers.phone)
@@ -459,11 +512,19 @@ def detect_weak_constraints(tables: dict[str, TableMetadata]) -> list[WeakConstr
         unique_col_sets: set[tuple[str, ...]] = {
             tuple(uq.columns) for uq in tbl.unique_constraints if uq.columns
         }
-        unique_col_sets.update(tuple(idx.columns) for idx in tbl.indexes if idx.is_unique and idx.columns)
-        indexed_prefixes: set[tuple[str, ...]] = {
-            tuple(idx.columns[:i])
+        unique_col_sets.update(
+            tuple(key_cols)
             for idx in tbl.indexes
-            for i in range(1, len(idx.columns) + 1)
+            if idx.is_unique
+            and idx.is_valid
+            and not idx.predicate
+            and (key_cols := idx.effective_key_columns)
+        )
+        indexed_prefixes: set[tuple[str, ...]] = {
+            tuple(key_cols[:i])
+            for idx in tbl.indexes
+            if idx.is_valid and (key_cols := idx.effective_key_columns)
+            for i in range(1, len(key_cols) + 1)
         }
         fk_cols = {col for fk in tbl.foreign_keys for col in fk.columns}
 
@@ -505,11 +566,12 @@ def detect_weak_constraints(tables: dict[str, TableMetadata]) -> list[WeakConstr
                 )
 
             # 3. Free-text categorical status/type/method columns without ENUM or CHECK
+            has_col_check = any(_check_covers_column(chk, col.name) for chk in tbl.check_constraints)
             if (
                 col.data_type in {"character varying", "text"}
                 and col.udt_name in {"varchar", "text"}
                 and any(tok in col_lower for tok in _CATEGORICAL_COL_TOKENS)
-                and not tbl.check_constraints
+                and not has_col_check
             ):
                 findings.append(
                     WeakConstraintFinding(
@@ -527,6 +589,7 @@ def detect_weak_constraints(tables: dict[str, TableMetadata]) -> list[WeakConstr
         # 4. Unindexed FK columns & FKs pointing to empty tables
         for fk in tbl.foreign_keys:
             fk_col_tuple = tuple(fk.columns)
+            target_label = _format_fk_target(fk, schema_name) or fk.referred_table
             if fk_col_tuple and fk_col_tuple not in indexed_prefixes:
                 findings.append(
                     WeakConstraintFinding(
@@ -536,11 +599,12 @@ def detect_weak_constraints(tables: dict[str, TableMetadata]) -> list[WeakConstr
                         severity="LOW",
                         description=(
                             f"FK {fk.constraint_name} ({tbl_name}.{', '.join(fk.columns)} -> "
-                            f"{fk.referred_table}) lacks a supporting index."
+                            f"{target_label}) lacks a supporting index."
                         ),
                     )
                 )
-            ref_tbl = tables.get(fk.referred_table)
+            is_local_ref = schema_name is None or fk.referred_schema == schema_name
+            ref_tbl = tables.get(fk.referred_table) if is_local_ref else None
             if ref_tbl is not None and ref_tbl.is_empty and not tbl.is_empty:
                 findings.append(
                     WeakConstraintFinding(
@@ -627,15 +691,23 @@ def _inspect_with_session(session: Session, *, schema: str) -> SchemaMetadata:
         constraint_col_sets = {tuple(u.columns) for u in tbl_uniques}
 
         for idx in tbl_indexes:
-            if idx.is_unique and not idx.is_primary and tuple(idx.columns) not in constraint_col_sets:
+            key_cols = idx.effective_key_columns
+            if (
+                idx.is_unique
+                and idx.is_valid
+                and not idx.is_primary
+                and not idx.predicate
+                and key_cols
+                and tuple(key_cols) not in constraint_col_sets
+            ):
                 tbl_uniques.append(
                     UniqueConstraintMetadata(
                         name=idx.name,
-                        columns=idx.columns,
+                        columns=key_cols,
                         source="unique_index",
                     )
                 )
-                constraint_col_sets.add(tuple(idx.columns))
+                constraint_col_sets.add(tuple(key_cols))
 
         row_cnt = int(row_counts.get(tbl_name, 0))
         tables[tbl_name] = TableMetadata(
@@ -652,8 +724,8 @@ def _inspect_with_session(session: Session, *, schema: str) -> SchemaMetadata:
             indexes=tbl_indexes,
         )
 
-    fk_graph, reverse_fk_graph = _build_fk_graphs(tables)
-    weak_constraints = detect_weak_constraints(tables)
+    fk_graph, reverse_fk_graph = _build_fk_graphs(tables, schema_name=schema)
+    weak_constraints = detect_weak_constraints(tables, schema_name=schema)
     empty_tables = [name for name, meta in tables.items() if meta.is_empty]
 
     metadata = SchemaMetadata(
@@ -727,7 +799,7 @@ def render_schema_markdown(metadata: SchemaMetadata) -> str:
             pk_str = ", ".join(f"`{c}`" for c in tbl.primary_key) or "—"
             empty_str = "Yes" if tbl.is_empty else "No"
             lines.append(
-                f"| [`{tbl_name}`](#table-{tbl_name.replace('_', '-')}) | "
+                f"| [`{tbl_name}`](#table-{tbl_name}) | "
                 f"{tbl.row_count:,} | {tbl.column_count} | {pk_str} | "
                 f"{len(tbl.foreign_keys)} | {len(tbl.unique_constraints)} | "
                 f"{len(tbl.check_constraints)} | {len(tbl.indexes)} | {empty_str} |"
@@ -741,7 +813,10 @@ def render_schema_markdown(metadata: SchemaMetadata) -> str:
         lines.append("flowchart LR")
         for child, parents in metadata.fk_graph.items():
             for parent in parents:
-                lines.append(f"    {child} --> {parent}")
+                parent_expr = (
+                    f'{parent.replace(".", "_")}["{parent}"]' if "." in parent else parent
+                )
+                lines.append(f"    {child} --> {parent_expr}")
         lines.append("```")
         lines.append("")
         lines.extend(["| Child Table | References (Parent Tables) | Referenced By (Child Tables) |", "|---|---|---|"])
@@ -804,14 +879,28 @@ def render_schema_markdown(metadata: SchemaMetadata) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _atomic_write_text(target: Path, content: str) -> Path:
+    """Write UTF-8 text atomically via a temporary file in the same directory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
 def write_schema_json(
     metadata: SchemaMetadata,
     output_path: Path | None = None,
 ) -> Path:
     """Serialize `SchemaMetadata` cleanly to `reports/schema_metadata.json`."""
     target = output_path or DEFAULT_JSON_REPORT_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(metadata.model_dump_json(indent=2), encoding="utf-8")
+    _atomic_write_text(target, metadata.model_dump_json(indent=2))
     logger.info("Wrote schema metadata JSON -> %s", target)
     return target
 
@@ -822,8 +911,7 @@ def write_schema_markdown(
 ) -> Path:
     """Render and save schema documentation Markdown to `docs/schema_documentation.md`."""
     target = output_path or DEFAULT_MARKDOWN_DOC_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(render_schema_markdown(metadata), encoding="utf-8")
+    _atomic_write_text(target, render_schema_markdown(metadata))
     logger.info("Wrote schema documentation Markdown -> %s", target)
     return target
 
