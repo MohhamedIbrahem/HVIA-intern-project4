@@ -6,9 +6,12 @@ This module:
 1. Copies the SQL dump into the Docker PostgreSQL container.
 2. Executes the dump with ON_ERROR_STOP=1.
 3. Creates a `raw` schema and snapshots all public tables with full metadata
-   (PKs, FKs, NOT NULL, defaults, indexes, CHECK/UNIQUE constraints, comments).
-4. Enforces immutability via write-privilege revocation, a read-only role, and
-   PostgreSQL triggers blocking INSERT/UPDATE/DELETE/TRUNCATE on `raw`.
+   (PKs, FKs, NOT NULL, defaults, indexes, CHECK/UNIQUE constraints, comments)
+   plus self-contained serial sequences.
+4. Enforces immutability by transferring `raw` ownership to a NOLOGIN
+   `raw_owner`, granting read-only access to `hvia_app` through the
+   `amira_readonly` group, revoking DDL/DML, and installing PostgreSQL triggers
+   that block INSERT/UPDATE/DELETE/TRUNCATE on `raw`.
 
 The dump's built-in $student_restore_guard$ prevents restoration into
 a database that already contains application tables.
@@ -35,6 +38,7 @@ COMPOSE_FILE = PROJECT_ROOT / "docker-compose.yml"
 CONTAINER_NAME = "hvia_postgres"
 CONTAINER_DUMP_PATH = "/tmp/restore_dump.sql"
 READONLY_ROLE = "amira_readonly"
+RAW_OWNER_ROLE = "raw_owner"
 
 EXPECTED_TABLE_COUNT = 42
 EXPECTED_ENUM_TYPES = {
@@ -53,6 +57,11 @@ def _validate_identifier(name: str) -> str:
     if not _IDENT_RE.fullmatch(name):
         raise ValueError(f"Unsafe SQL identifier: {name!r}")
     return name
+
+
+def _sql_literal(value: str) -> str:
+    """Quote a string literal for PostgreSQL SQL."""
+    return "'" + value.replace("'", "''") + "'"
 
 
 def _compose_cmd(*args: str) -> list[str]:
@@ -249,41 +258,230 @@ def _copy_raw_foreign_keys(*, db: str | None = None) -> int:
     return raw_fk_count
 
 
+def _copy_raw_sequences(*, db: str | None = None) -> int:
+    """
+    Recreate serial sequences inside `raw` and repoint raw column defaults at
+    them, so `raw` does not depend on mutable `public` sequences.
+    Returns the number of raw sequences after the operation.
+    """
+    seq_sql = """
+    DO $$
+    DECLARE
+        r RECORD;
+        seq_params RECORD;
+        seq_name TEXT;
+        seq_last_val BIGINT;
+        seq_is_called BOOLEAN;
+        created_cnt INT := 0;
+    BEGIN
+        FOR r IN
+            SELECT
+                c.relname AS table_name,
+                a.attname AS column_name,
+                pg_get_serial_sequence(format('public.%I', c.relname), a.attname) AS qualified_seq
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+            WHERE n.nspname = 'public'
+              AND c.relkind = 'r'
+              AND pg_get_serial_sequence(format('public.%I', c.relname), a.attname) IS NOT NULL
+            ORDER BY c.relname, a.attnum
+        LOOP
+            seq_name := split_part(r.qualified_seq, '.', 2);
+
+            IF NOT EXISTS (
+                SELECT 1
+                FROM pg_class sc
+                JOIN pg_namespace sn ON sn.oid = sc.relnamespace
+                WHERE sn.nspname = 'raw'
+                  AND sc.relname = seq_name
+                  AND sc.relkind = 'S'
+            ) THEN
+                SELECT seqincrement, seqmin, seqmax, seqstart, seqcache, seqcycle
+                INTO seq_params
+                FROM pg_sequence
+                WHERE seqrelid = r.qualified_seq::regclass;
+
+                EXECUTE format(
+                    'CREATE SEQUENCE raw.%I INCREMENT BY %s MINVALUE %s MAXVALUE %s '
+                    'START WITH %s CACHE %s %s;',
+                    seq_name,
+                    seq_params.seqincrement,
+                    seq_params.seqmin,
+                    seq_params.seqmax,
+                    seq_params.seqstart,
+                    seq_params.seqcache,
+                    CASE WHEN seq_params.seqcycle THEN 'CYCLE' ELSE 'NO CYCLE' END
+                );
+                created_cnt := created_cnt + 1;
+            END IF;
+
+            EXECUTE format('SELECT last_value, is_called FROM public.%I', seq_name)
+                INTO seq_last_val, seq_is_called;
+            PERFORM setval(format('raw.%I', seq_name), seq_last_val, seq_is_called);
+
+            EXECUTE format(
+                'ALTER TABLE raw.%I ALTER COLUMN %I SET DEFAULT nextval(%L::regclass);',
+                r.table_name,
+                r.column_name,
+                'raw.' || seq_name
+            );
+            EXECUTE format(
+                'ALTER SEQUENCE raw.%I OWNED BY raw.%I.%I;',
+                seq_name,
+                r.table_name,
+                r.column_name
+            );
+        END LOOP;
+        RAISE NOTICE 'Created % raw sequences', created_cnt;
+    END $$;
+    """
+    _psql_stdin(seq_sql, db=db)
+    raw_seq_count = int(
+        _psql(
+            "SELECT COUNT(*) FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'raw' AND c.relkind = 'S';",
+            db=db,
+        )
+    )
+    logger.info("Raw schema sequences verified: %d", raw_seq_count)
+    return raw_seq_count
+
+
 def _enforce_raw_immutability(*, db: str | None = None) -> None:
     """
     Lock down the `raw` schema against accidental or unauthorized mutations:
-    1. Create a non-superuser read-only role `amira_readonly` with SELECT on `raw`.
-    2. Revoke INSERT, UPDATE, DELETE, TRUNCATE from PUBLIC and app user.
-    3. Install BEFORE INSERT/UPDATE/DELETE/TRUNCATE triggers on all `raw` tables
-       so even superuser sessions cannot mutate `raw` without explicit rebuild.
+    1. Create/repair `raw_owner` (NOLOGIN), `amira_readonly` (NOLOGIN group),
+       and the non-superuser application login `hvia_app`.
+    2. Transfer ownership of the `raw` schema, tables, sequences, and trigger
+       function to `raw_owner`.
+    3. Grant SELECT on `public`/`raw` to `amira_readonly`, grant that group to
+       `hvia_app`, and revoke CREATE/INSERT/UPDATE/DELETE/TRUNCATE.
+    4. Install row- and statement-level triggers on all `raw` tables so normal
+       sessions (including table owners) cannot mutate `raw`.
+
+    The triggers are `ENABLE ALWAYS`, so they also fire when
+    `session_replication_role=replica`. A PostgreSQL superuser can still
+    explicitly disable/drop triggers or drop the schema; those operations are
+    reserved for the audited rebuild path (`rebuild_raw_schema(confirm=True)`).
     """
     settings = get_settings()
-    app_user = _validate_identifier(settings.postgres_user)
+    app_user = _validate_identifier(settings.postgres_app_user)
+    raw_owner = _validate_identifier(RAW_OWNER_ROLE)
     ro_role = _validate_identifier(READONLY_ROLE)
+    if len({app_user, raw_owner, ro_role}) != 3:
+        raise ValueError("The app, raw-owner, and read-only roles must be distinct.")
 
-    lock_sql = f"""
+    app_password = (
+        settings.postgres_app_password.get_secret_value()
+        if settings.postgres_app_password
+        else ""
+    )
+    if not app_password:
+        raise RuntimeError(
+            "POSTGRES_APP_PASSWORD is required to create the application role. "
+            "Set it in .env before running the restore."
+        )
+    app_password_literal = _sql_literal(app_password)
+
+    role_sql = f"""
     DO $$
-    DECLARE
-        tbl TEXT;
     BEGIN
-        -- 1. Ensure read-only role exists
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{raw_owner}') THEN
+            CREATE ROLE {raw_owner} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+        END IF;
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ro_role}') THEN
             CREATE ROLE {ro_role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
         END IF;
-
-        -- 2. Grant strictly read-only privileges to amira_readonly
-        GRANT USAGE ON SCHEMA raw TO {ro_role};
-        GRANT SELECT ON ALL TABLES IN SCHEMA raw TO {ro_role};
-        ALTER DEFAULT PRIVILEGES IN SCHEMA raw GRANT SELECT ON TABLES TO {ro_role};
-
-        -- 3. Revoke write privileges from PUBLIC and app role
-        REVOKE CREATE ON SCHEMA raw FROM PUBLIC;
-        REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA raw FROM PUBLIC;
-        REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA raw FROM {app_user};
-        ALTER DEFAULT PRIVILEGES IN SCHEMA raw
-            REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLES FROM {app_user};
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{app_user}') THEN
+            CREATE ROLE {app_user} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+        END IF;
     END $$;
 
+    ALTER ROLE {raw_owner} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    ALTER ROLE {ro_role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    ALTER ROLE {app_user} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT
+        PASSWORD {app_password_literal};
+
+    GRANT {ro_role} TO {app_user};
+    """
+    _psql_stdin(role_sql, db=db)
+
+    ownership_sql = f"""
+    ALTER SCHEMA raw OWNER TO {raw_owner};
+
+    DO $$
+    DECLARE
+        obj RECORD;
+    BEGIN
+        FOR obj IN
+            SELECT c.relname, c.relkind
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'raw'
+              AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f')
+            ORDER BY c.relname
+        LOOP
+            IF obj.relkind = 'S' THEN
+                EXECUTE format('ALTER SEQUENCE raw.%I OWNER TO %I;', obj.relname, '{raw_owner}');
+            ELSIF obj.relkind = 'v' THEN
+                EXECUTE format('ALTER VIEW raw.%I OWNER TO %I;', obj.relname, '{raw_owner}');
+            ELSIF obj.relkind = 'm' THEN
+                EXECUTE format(
+                    'ALTER MATERIALIZED VIEW raw.%I OWNER TO %I;', obj.relname, '{raw_owner}'
+                );
+            ELSIF obj.relkind = 'f' THEN
+                EXECUTE format(
+                    'ALTER FOREIGN TABLE raw.%I OWNER TO %I;', obj.relname, '{raw_owner}'
+                );
+            ELSE
+                EXECUTE format('ALTER TABLE raw.%I OWNER TO %I;', obj.relname, '{raw_owner}');
+            END IF;
+        END LOOP;
+    END $$;
+    """
+    _psql_stdin(ownership_sql, db=db)
+
+    privilege_sql = f"""
+    REVOKE ALL ON SCHEMA raw FROM PUBLIC;
+    REVOKE ALL ON SCHEMA raw FROM {app_user};
+    REVOKE ALL ON SCHEMA raw FROM {ro_role};
+    GRANT USAGE ON SCHEMA raw TO {ro_role};
+
+    REVOKE ALL ON ALL TABLES IN SCHEMA raw FROM PUBLIC;
+    REVOKE ALL ON ALL TABLES IN SCHEMA raw FROM {app_user};
+    REVOKE ALL ON ALL TABLES IN SCHEMA raw FROM {ro_role};
+    GRANT SELECT ON ALL TABLES IN SCHEMA raw TO {ro_role};
+
+    REVOKE ALL ON ALL SEQUENCES IN SCHEMA raw FROM PUBLIC;
+    REVOKE ALL ON ALL SEQUENCES IN SCHEMA raw FROM {app_user};
+    REVOKE ALL ON ALL SEQUENCES IN SCHEMA raw FROM {ro_role};
+
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    REVOKE CREATE ON SCHEMA public FROM {app_user};
+    REVOKE CREATE ON SCHEMA public FROM {ro_role};
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public
+        FROM {app_user};
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public
+        FROM {ro_role};
+    REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {app_user};
+    REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {ro_role};
+    GRANT USAGE ON SCHEMA public TO {ro_role};
+    GRANT SELECT ON ALL TABLES IN SCHEMA public TO {ro_role};
+
+    ALTER DEFAULT PRIVILEGES IN SCHEMA raw GRANT SELECT ON TABLES TO {ro_role};
+    ALTER DEFAULT PRIVILEGES IN SCHEMA raw
+        REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLES FROM PUBLIC;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA raw
+        REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLES FROM {app_user};
+    ALTER DEFAULT PRIVILEGES IN SCHEMA raw
+        REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLES FROM {ro_role};
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {ro_role};
+    """
+    _psql_stdin(privilege_sql, db=db)
+
+    trigger_sql = f"""
     CREATE OR REPLACE FUNCTION raw.prevent_raw_mutation()
     RETURNS trigger
     LANGUAGE plpgsql
@@ -294,6 +492,8 @@ def _enforce_raw_immutability(*, db: str | None = None) -> None:
             USING ERRCODE = 'insufficient_privilege';
     END;
     $fn$;
+
+    ALTER FUNCTION raw.prevent_raw_mutation() OWNER TO {raw_owner};
 
     DO $$
     DECLARE
@@ -320,6 +520,10 @@ def _enforce_raw_immutability(*, db: str | None = None) -> None:
                     tbl
                 );
             END IF;
+            EXECUTE format(
+                'ALTER TABLE raw.%I ENABLE ALWAYS TRIGGER trg_raw_immutable_row;',
+                tbl
+            );
 
             IF NOT EXISTS (
                 SELECT 1
@@ -337,19 +541,25 @@ def _enforce_raw_immutability(*, db: str | None = None) -> None:
                     tbl
                 );
             END IF;
+            EXECUTE format(
+                'ALTER TABLE raw.%I ENABLE ALWAYS TRIGGER trg_raw_immutable_stmt;',
+                tbl
+            );
         END LOOP;
     END $$;
     """
-    _psql_stdin(lock_sql, db=db)
-    logger.info("Immutability triggers and read-only permissions active on 'raw' schema")
+    _psql_stdin(trigger_sql, db=db)
+    logger.info("Raw ownership, read-only grants, and immutability triggers enforced")
 
 
 def ensure_raw_protection(*, db: str | None = None) -> None:
     """
-    Idempotently apply missing FK constraints and immutability locks onto an
-    already-created `raw` schema without modifying or dropping existing rows.
+    Idempotently apply missing FKs/sequences, ownership transfer, read-only
+    grants, and immutability locks onto an already-created `raw` schema without
+    modifying or dropping existing rows.
     """
     _copy_raw_foreign_keys(db=db)
+    _copy_raw_sequences(db=db)
     _enforce_raw_immutability(db=db)
 
 
@@ -357,7 +567,8 @@ def ensure_raw_protection(*, db: str | None = None) -> None:
 def create_raw_schema(*, db: str | None = None) -> None:
     """
     Safely create the `raw` schema and snapshot any missing public tables into it
-    preserving full metadata (PKs, FKs, NOT NULL, defaults, indexes, comments).
+    preserving full metadata (PKs, FKs, NOT NULL, defaults, indexes, comments)
+    and self-contained serial sequences.
 
     Existing `raw` tables are NEVER dropped or overwritten here; use
     `rebuild_raw_schema(confirm=True)` when an explicit full rebuild is required.
@@ -400,7 +611,7 @@ def create_raw_schema(*, db: str | None = None) -> None:
     else:
         logger.info("All %d 'raw' tables already exist — none dropped or modified", len(tables))
 
-    # Ensure FK parity and immutability enforcement are active
+    # Ensure FK/sequence parity, ownership, grants, and triggers are active
     ensure_raw_protection(db=target_db)
 
 
@@ -433,10 +644,17 @@ def verify_restore(*, db: str | None = None) -> dict:
     - Table count and names parity (`public` vs `raw`)
     - ENUM types
     - Single-query row-count parity across all tables
-    - Constraint/index parity (PK, FK, NOT NULL, DEFAULT, indexes)
-    - Raw immutability triggers presence
+    - Definition parity (PK, FK, NOT NULL, DEFAULT, indexes, UNIQUE, CHECK,
+      serial sequences)
+    - Security posture (`raw_owner` ownership, app-role privileges, and
+      42 row + 42 statement immutability triggers)
     """
-    verify_sql = """
+    settings = get_settings()
+    app_user = _validate_identifier(settings.postgres_app_user)
+    raw_owner = _validate_identifier(RAW_OWNER_ROLE)
+    ro_role = _validate_identifier(READONLY_ROLE)
+
+    verify_sql = f"""
     WITH counts AS (
         SELECT
             n.nspname AS schema_name,
@@ -497,11 +715,134 @@ def verify_restore(*, db: str | None = None) -> dict:
     SELECT 'RAW_DEFAULTS=' || COUNT(*) FROM information_schema.columns
         WHERE table_schema = 'raw' AND column_default IS NOT NULL;
 
-    SELECT 'RAW_IMMUTABILITY_TRIGGERS=' || COUNT(DISTINCT c.relname)
+    SELECT 'PUBLIC_UNIQUES=' || COUNT(*) FROM information_schema.table_constraints
+        WHERE constraint_schema = 'public' AND constraint_type = 'UNIQUE';
+    SELECT 'RAW_UNIQUES=' || COUNT(*) FROM information_schema.table_constraints
+        WHERE constraint_schema = 'raw' AND constraint_type = 'UNIQUE';
+
+    SELECT 'PUBLIC_CHECKS=' || COUNT(*) FROM information_schema.table_constraints
+        WHERE constraint_schema = 'public' AND constraint_type = 'CHECK';
+    SELECT 'RAW_CHECKS=' || COUNT(*) FROM information_schema.table_constraints
+        WHERE constraint_schema = 'raw' AND constraint_type = 'CHECK';
+
+    SELECT 'PUBLIC_SEQUENCES=' || COUNT(*)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'S';
+    SELECT 'RAW_SEQUENCES=' || COUNT(*)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'raw' AND c.relkind = 'S';
+
+    SELECT 'RAW_SCHEMA_OWNER=' || COALESCE((
+        SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'raw'
+    ), '');
+    SELECT 'RAW_TABLE_OWNERS=' || COALESCE((
+        SELECT string_agg(DISTINCT pg_get_userbyid(c.relowner), ','
+                          ORDER BY pg_get_userbyid(c.relowner))
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'raw' AND c.relkind = 'r'
+    ), '');
+    SELECT 'RAW_TABLE_OWNER_COUNT=' || COUNT(*)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'raw' AND c.relkind = 'r'
+          AND pg_get_userbyid(c.relowner) = '{raw_owner}';
+    SELECT 'RAW_SEQUENCE_OWNER_COUNT=' || COUNT(*)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'raw' AND c.relkind = 'S'
+          AND pg_get_userbyid(c.relowner) = '{raw_owner}';
+    SELECT 'RAW_FUNCTION_OWNER=' || COALESCE((
+        SELECT pg_get_userbyid(p.proowner)
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'raw' AND p.proname = 'prevent_raw_mutation'
+        LIMIT 1
+    ), '');
+
+    SELECT 'RAW_OWNER_SUPER=' || COALESCE((
+        SELECT rolsuper::text FROM pg_roles WHERE rolname = '{raw_owner}'
+    ), 'missing');
+    SELECT 'RAW_OWNER_LOGIN=' || COALESCE((
+        SELECT rolcanlogin::text FROM pg_roles WHERE rolname = '{raw_owner}'
+    ), 'missing');
+    SELECT 'APP_ROLE_SUPER=' || COALESCE((
+        SELECT rolsuper::text FROM pg_roles WHERE rolname = '{app_user}'
+    ), 'missing');
+    SELECT 'APP_ROLE_LOGIN=' || COALESCE((
+        SELECT rolcanlogin::text FROM pg_roles WHERE rolname = '{app_user}'
+    ), 'missing');
+
+    SELECT 'APP_GROUP_MEMBER=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL OR to_regrole('{ro_role}') IS NULL
+            THEN 'missing'
+        ELSE pg_has_role('{app_user}', '{ro_role}', 'MEMBER')::text
+    END;
+    SELECT 'APP_RAW_OWNER_MEMBER=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL OR to_regrole('{raw_owner}') IS NULL
+            THEN 'missing'
+        ELSE pg_has_role('{app_user}', '{raw_owner}', 'MEMBER')::text
+    END;
+
+    SELECT 'APP_RAW_USAGE=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL THEN 'missing'
+        ELSE has_schema_privilege('{app_user}', 'raw', 'USAGE')::text
+    END;
+    SELECT 'APP_RAW_CREATE=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL THEN 'missing'
+        ELSE has_schema_privilege('{app_user}', 'raw', 'CREATE')::text
+    END;
+    SELECT 'APP_RAW_SELECT=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL OR to_regclass('raw.branches') IS NULL
+            THEN 'missing'
+        ELSE has_table_privilege('{app_user}', 'raw.branches', 'SELECT')::text
+    END;
+    SELECT 'APP_RAW_INSERT=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL OR to_regclass('raw.branches') IS NULL
+            THEN 'missing'
+        ELSE has_table_privilege('{app_user}', 'raw.branches', 'INSERT')::text
+    END;
+    SELECT 'APP_RAW_UPDATE=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL OR to_regclass('raw.branches') IS NULL
+            THEN 'missing'
+        ELSE has_table_privilege('{app_user}', 'raw.branches', 'UPDATE')::text
+    END;
+    SELECT 'APP_RAW_DELETE=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL OR to_regclass('raw.branches') IS NULL
+            THEN 'missing'
+        ELSE has_table_privilege('{app_user}', 'raw.branches', 'DELETE')::text
+    END;
+    SELECT 'APP_RAW_TRUNCATE=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL OR to_regclass('raw.branches') IS NULL
+            THEN 'missing'
+        ELSE has_table_privilege('{app_user}', 'raw.branches', 'TRUNCATE')::text
+    END;
+    SELECT 'APP_PUBLIC_SELECT=' || CASE
+        WHEN to_regrole('{app_user}') IS NULL OR to_regclass('public.branches') IS NULL
+            THEN 'missing'
+        ELSE has_table_privilege('{app_user}', 'public.branches', 'SELECT')::text
+    END;
+
+    SELECT 'RAW_ROW_TRIGGERS=' || COUNT(*)
         FROM pg_trigger t
         JOIN pg_class c ON c.oid = t.tgrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'raw' AND t.tgname = 'trg_raw_immutable_stmt';
+        WHERE n.nspname = 'raw' AND t.tgname = 'trg_raw_immutable_row'
+          AND NOT t.tgisinternal;
+    SELECT 'RAW_ROW_TRIGGERS_ALWAYS=' || COUNT(*)
+        FROM pg_trigger t
+        JOIN pg_class c ON c.oid = t.tgrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'raw' AND t.tgname = 'trg_raw_immutable_row'
+          AND t.tgenabled = 'A' AND NOT t.tgisinternal;
+    SELECT 'RAW_STMT_TRIGGERS=' || COUNT(*)
+        FROM pg_trigger t
+        JOIN pg_class c ON c.oid = t.tgrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'raw' AND t.tgname = 'trg_raw_immutable_stmt'
+          AND NOT t.tgisinternal;
+    SELECT 'RAW_STMT_TRIGGERS_ALWAYS=' || COUNT(*)
+        FROM pg_trigger t
+        JOIN pg_class c ON c.oid = t.tgrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'raw' AND t.tgname = 'trg_raw_immutable_stmt'
+          AND t.tgenabled = 'A' AND NOT t.tgisinternal;
     """
     raw_out = _psql_stdin(verify_sql, db=db)
     kv: dict[str, str] = {}
@@ -525,7 +866,18 @@ def verify_restore(*, db: str | None = None) -> dict:
     raw_idx = int(kv.get("RAW_INDEXES", 0))
     pub_def = int(kv.get("PUBLIC_DEFAULTS", 0))
     raw_def = int(kv.get("RAW_DEFAULTS", 0))
-    raw_trig = int(kv.get("RAW_IMMUTABILITY_TRIGGERS", 0))
+    pub_unique = int(kv.get("PUBLIC_UNIQUES", 0))
+    raw_unique = int(kv.get("RAW_UNIQUES", 0))
+    pub_checks = int(kv.get("PUBLIC_CHECKS", 0))
+    raw_checks = int(kv.get("RAW_CHECKS", 0))
+    pub_seq = int(kv.get("PUBLIC_SEQUENCES", 0))
+    raw_seq = int(kv.get("RAW_SEQUENCES", 0))
+    raw_seq_owner = int(kv.get("RAW_SEQUENCE_OWNER_COUNT", 0))
+    raw_table_owner = int(kv.get("RAW_TABLE_OWNER_COUNT", 0))
+    raw_row_trig = int(kv.get("RAW_ROW_TRIGGERS", 0))
+    raw_row_always = int(kv.get("RAW_ROW_TRIGGERS_ALWAYS", 0))
+    raw_stmt_trig = int(kv.get("RAW_STMT_TRIGGERS", 0))
+    raw_stmt_always = int(kv.get("RAW_STMT_TRIGGERS_ALWAYS", 0))
 
     metadata_match = (
         pub_pks == raw_pks
@@ -533,6 +885,34 @@ def verify_restore(*, db: str | None = None) -> dict:
         and pub_nn == raw_nn
         and pub_idx == raw_idx
         and pub_def == raw_def
+        and pub_unique == raw_unique
+        and pub_checks == raw_checks
+        and pub_seq == raw_seq
+    )
+
+    security_match = (
+        kv.get("RAW_SCHEMA_OWNER") == raw_owner
+        and raw_table_owner == len(raw_tables)
+        and raw_seq_owner == raw_seq
+        and kv.get("RAW_FUNCTION_OWNER") == raw_owner
+        and kv.get("RAW_OWNER_SUPER") == "false"
+        and kv.get("RAW_OWNER_LOGIN") == "false"
+        and kv.get("APP_ROLE_SUPER") == "false"
+        and kv.get("APP_ROLE_LOGIN") == "true"
+        and kv.get("APP_GROUP_MEMBER") == "true"
+        and kv.get("APP_RAW_OWNER_MEMBER") == "false"
+        and kv.get("APP_RAW_USAGE") == "true"
+        and kv.get("APP_RAW_CREATE") == "false"
+        and kv.get("APP_RAW_SELECT") == "true"
+        and kv.get("APP_RAW_INSERT") == "false"
+        and kv.get("APP_RAW_UPDATE") == "false"
+        and kv.get("APP_RAW_DELETE") == "false"
+        and kv.get("APP_RAW_TRUNCATE") == "false"
+        and kv.get("APP_PUBLIC_SELECT") == "true"
+        and raw_row_trig == len(raw_tables)
+        and raw_stmt_trig == len(raw_tables)
+        and raw_row_always == len(raw_tables)
+        and raw_stmt_always == len(raw_tables)
     )
 
     summary = {
@@ -555,25 +935,62 @@ def verify_restore(*, db: str | None = None) -> dict:
         "raw_index_count": raw_idx,
         "public_default_count": pub_def,
         "raw_default_count": raw_def,
+        "public_unique_count": pub_unique,
+        "raw_unique_count": raw_unique,
+        "public_check_count": pub_checks,
+        "raw_check_count": raw_checks,
+        "public_sequence_count": pub_seq,
+        "raw_sequence_count": raw_seq,
+        "raw_sequence_owner_count": raw_seq_owner,
+        "raw_schema_owner": kv.get("RAW_SCHEMA_OWNER", ""),
+        "raw_table_owners": kv.get("RAW_TABLE_OWNERS", ""),
+        "raw_table_owner_count": raw_table_owner,
+        "raw_function_owner": kv.get("RAW_FUNCTION_OWNER", ""),
+        "raw_owner_superuser": kv.get("RAW_OWNER_SUPER", ""),
+        "raw_owner_login": kv.get("RAW_OWNER_LOGIN", ""),
+        "app_role_superuser": kv.get("APP_ROLE_SUPER", ""),
+        "app_role_login": kv.get("APP_ROLE_LOGIN", ""),
+        "app_group_member": kv.get("APP_GROUP_MEMBER", ""),
+        "app_raw_owner_member": kv.get("APP_RAW_OWNER_MEMBER", ""),
+        "app_raw_usage": kv.get("APP_RAW_USAGE", ""),
+        "app_raw_create": kv.get("APP_RAW_CREATE", ""),
+        "app_raw_select": kv.get("APP_RAW_SELECT", ""),
+        "app_raw_insert": kv.get("APP_RAW_INSERT", ""),
+        "app_raw_update": kv.get("APP_RAW_UPDATE", ""),
+        "app_raw_delete": kv.get("APP_RAW_DELETE", ""),
+        "app_raw_truncate": kv.get("APP_RAW_TRUNCATE", ""),
+        "app_public_select": kv.get("APP_PUBLIC_SELECT", ""),
+        "raw_row_trigger_count": raw_row_trig,
+        "raw_statement_trigger_count": raw_stmt_trig,
+        "raw_row_triggers_always": raw_row_always,
+        "raw_statement_triggers_always": raw_stmt_always,
+        "raw_immutability_trigger_tables": raw_stmt_trig,
         "metadata_match": metadata_match,
-        "raw_immutability_trigger_tables": raw_trig,
+        "security_match": security_match,
     }
 
     logger.info(
         "Verification: public=%d raw=%d enums=%d tables_match=%s rows_match=%s "
-        "metadata_match=%s (PK=%d/%d FK=%d/%d NN=%d/%d IDX=%d/%d DEF=%d/%d) triggers=%d",
+        "metadata_match=%s security_match=%s "
+        "(PK=%d/%d FK=%d/%d NN=%d/%d IDX=%d/%d DEF=%d/%d UQ=%d/%d CHK=%d/%d SEQ=%d/%d) "
+        "triggers=%d/%d always=%d/%d",
         len(public_tables),
         len(raw_tables),
         len(found_enums),
         summary["tables_match"],
         summary["row_counts_match"],
         metadata_match,
+        security_match,
         raw_pks, pub_pks,
         raw_fks, pub_fks,
         raw_nn, pub_nn,
         raw_idx, pub_idx,
         raw_def, pub_def,
-        raw_trig,
+        raw_unique, pub_unique,
+        raw_checks, pub_checks,
+        raw_seq, pub_seq,
+        raw_row_trig, raw_stmt_trig,
+        raw_row_always, raw_stmt_always,
     )
 
     return summary
@@ -585,11 +1002,15 @@ def verify_restore(*, db: str | None = None) -> dict:
 @log_execution("restore.pipeline")
 def run_full_restore(dump_path: Path | None = None) -> dict:
     """
-    Execute the restore pipeline safely:
+    Execute the restore pipeline safely on an empty target database:
     1. Copy dump to container
     2. Restore SQL dump (protected by $student_restore_guard$)
-    3. Create missing `raw` tables & enforce immutability (never drops existing `raw`)
-    4. Verify tables, ENUMs, rows, constraints, and triggers
+    3. Create missing `raw` tables, sequences, ownership, grants, and triggers
+       (never drops existing `raw`)
+    4. Verify tables, ENUMs, rows, definitions, and security posture
+
+    On an already-restored database, use `create_raw_schema()` / `--ensure-raw`
+    instead so `$student_restore_guard$` is never bypassed.
     """
     setup_logging()
 
@@ -598,7 +1019,15 @@ def run_full_restore(dump_path: Path | None = None) -> dict:
     logger.info("=" * 60)
 
     copy_dump_to_container(dump_path)
-    execute_restore()
+    try:
+        execute_restore()
+    except RuntimeError as exc:
+        if "Restore guard triggered" in str(exc):
+            logger.warning(
+                "Target database is already populated; use `python -m etl.restore --ensure-raw` "
+                "to verify or repair raw immutability without re-loading the dump."
+            )
+        raise
     create_raw_schema()
     summary = verify_restore()
 
@@ -613,13 +1042,18 @@ def run_full_restore(dump_path: Path | None = None) -> dict:
         logger.warning("Public and raw schemas have different table sets!")
     if not summary["metadata_match"]:
         logger.warning("Public and raw metadata constraints do not fully match!")
+    if not summary["security_match"]:
+        logger.warning(
+            "Raw security posture does not match the required role/ownership/privilege model!"
+        )
 
     logger.info("=" * 60)
     logger.info(
-        "RESTORE COMPLETE — public: %d, raw: %d, metadata_match: %s",
+        "RESTORE COMPLETE — public: %d, raw: %d, metadata_match: %s, security_match: %s",
         summary["public_table_count"],
         summary["raw_table_count"],
         summary["metadata_match"],
+        summary["security_match"],
     )
     logger.info("=" * 60)
 
@@ -632,7 +1066,18 @@ def run_full_restore(dump_path: Path | None = None) -> dict:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Restore SQL dump & maintain immutable raw schema.")
     parser.add_argument("dump_path", nargs="?", type=Path, help="Optional path to SQL dump file.")
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--ensure-raw",
+        action="store_true",
+        help="Non-destructively repair missing raw objects, roles, grants, and triggers.",
+    )
+    mode_group.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify public/raw parity and immutability posture without making changes.",
+    )
+    mode_group.add_argument(
         "--rebuild-raw",
         action="store_true",
         help="Explicitly rebuild `raw` schema from `public` (requires --confirm).",
@@ -655,17 +1100,28 @@ if __name__ == "__main__":
             sys.exit(2)
         rebuild_raw_schema(confirm=True)
         result = verify_restore()
+    elif args.ensure_raw:
+        create_raw_schema()
+        result = verify_restore()
+    elif args.verify_only:
+        result = verify_restore()
     else:
         result = run_full_restore(args.dump_path)
 
     if result["public_table_count"] != EXPECTED_TABLE_COUNT:
         print(f"WARNING: Expected {EXPECTED_TABLE_COUNT} tables, got {result['public_table_count']}")
         sys.exit(1)
-    if not (result["tables_match"] and result["row_counts_match"] and result["metadata_match"]):
-        print("WARNING: public and raw schemas parity check failed")
+    if not (
+        result["tables_match"]
+        and result["row_counts_match"]
+        and result["metadata_match"]
+        and result["security_match"]
+    ):
+        print("WARNING: public/raw parity or raw security posture check failed")
         sys.exit(1)
 
     print(
         f"SUCCESS: {result['public_table_count']} tables verified, "
-        f"PK={result['raw_pk_count']}, FK={result['raw_fk_count']}, raw immutability active"
+        f"PK={result['raw_pk_count']}, FK={result['raw_fk_count']}, "
+        f"sequences={result['raw_sequence_count']}, raw immutability active"
     )

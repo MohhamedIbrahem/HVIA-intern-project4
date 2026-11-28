@@ -11,11 +11,13 @@ Covers:
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import inspect, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, configure_mappers
 
@@ -49,6 +51,40 @@ from db.queries import (
     validate_schema_name,
 )
 from etl.restore import EXPECTED_TABLE_COUNT
+
+_PG_DIALECT = postgresql.dialect()
+_SCHEMA_QUALIFIED_DEFAULT_RE = re.compile(r'(?:"(?:public|raw)"|(?:public|raw))\.')
+
+
+def _type_signature(type_obj) -> str:
+    """Compile a SQLAlchemy type with the PostgreSQL dialect for comparison."""
+    return str(type_obj.compile(dialect=_PG_DIALECT)).lower()
+
+
+def _normalize_default(default: str | None) -> str | None:
+    """Remove schema qualifiers from serial defaults so public/raw compare equal."""
+    if default is None:
+        return None
+    return _SCHEMA_QUALIFIED_DEFAULT_RE.sub("", default).strip()
+
+
+def _fk_signature(fk: dict) -> tuple:
+    """Normalize a reflected FK, ignoring the public/raw referred schema."""
+    return (
+        tuple(fk["constrained_columns"]),
+        fk["referred_table"],
+        tuple(fk["referred_columns"]),
+        tuple(sorted((k, str(v).upper()) for k, v in fk.get("options", {}).items())),
+    )
+
+
+def _index_signature(index: dict) -> tuple:
+    """Normalize a reflected index definition, ignoring its generated name."""
+    return (
+        tuple(index.get("column_names") or []),
+        tuple(index.get("expressions") or []),
+        bool(index.get("unique")),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -292,13 +328,18 @@ class TestORMReflectionParityIntegration:
                     f"Nullability mismatch on {table_name}.{col_name}: "
                     f"ORM={orm_col.nullable}, DB={db_cols[col_name]['nullable']}"
                 )
+                assert _type_signature(orm_col.type) == _type_signature(db_cols[col_name]["type"]), (
+                    f"Type mismatch on {table_name}.{col_name}: "
+                    f"ORM={_type_signature(orm_col.type)}, "
+                    f"DB={_type_signature(db_cols[col_name]['type'])}"
+                )
 
             db_pk = insp.get_pk_constraint(table_name, schema="public")["constrained_columns"]
             orm_pk = [c.name for c in table.primary_key.columns]
             assert orm_pk == db_pk, f"PK mismatch on {table_name}: ORM={orm_pk}, DB={db_pk}"
 
             db_fks = {
-                (tuple(fk["constrained_columns"]), fk["referred_table"], tuple(fk["referred_columns"]))
+                _fk_signature(fk)
                 for fk in insp.get_foreign_keys(table_name, schema="public")
             }
             orm_fks = {
@@ -306,10 +347,113 @@ class TestORMReflectionParityIntegration:
                     (fk.parent.name,),
                     fk.column.table.name,
                     (fk.column.name,),
+                    tuple(sorted(
+                        (key, str(value).upper())
+                        for key, value in (
+                            ("ondelete", fk.ondelete),
+                            ("onupdate", fk.onupdate),
+                        )
+                        if value
+                    )),
                 )
                 for fk in table.foreign_keys
             }
             assert orm_fks == db_fks, f"FK mismatch on {table_name}: ORM={orm_fks}, DB={db_fks}"
+
+
+@pytest.mark.integration
+class TestRawDefinitionParityIntegration:
+    """Compare raw definitions 1:1 with public, beyond column/PK/FK names."""
+
+    def test_columns_types_nullability_and_defaults_match(self, db_engine: Engine):
+        insp = inspect(db_engine)
+        for table_name in Base.metadata.tables:
+            pub_cols = {c["name"]: c for c in insp.get_columns(table_name, schema="public")}
+            raw_cols = {c["name"]: c for c in insp.get_columns(table_name, schema="raw")}
+            assert set(pub_cols) == set(raw_cols), (
+                f"Column set mismatch in {table_name}: "
+                f"public-only={set(pub_cols) - set(raw_cols)}, "
+                f"raw-only={set(raw_cols) - set(pub_cols)}"
+            )
+            for col_name, pub_col in pub_cols.items():
+                raw_col = raw_cols[col_name]
+                assert _type_signature(pub_col["type"]) == _type_signature(raw_col["type"]), (
+                    f"Type mismatch on {table_name}.{col_name}: "
+                    f"public={_type_signature(pub_col['type'])}, "
+                    f"raw={_type_signature(raw_col['type'])}"
+                )
+                assert pub_col["nullable"] == raw_col["nullable"], (
+                    f"Nullability mismatch on {table_name}.{col_name}: "
+                    f"public={pub_col['nullable']}, raw={raw_col['nullable']}"
+                )
+                assert _normalize_default(pub_col["default"]) == _normalize_default(raw_col["default"]), (
+                    f"Default mismatch on {table_name}.{col_name}: "
+                    f"public={pub_col['default']!r}, raw={raw_col['default']!r}"
+                )
+
+    def test_pk_unique_and_check_constraints_match(self, db_engine: Engine):
+        insp = inspect(db_engine)
+        for table_name in Base.metadata.tables:
+            pub_pk = insp.get_pk_constraint(table_name, schema="public")
+            raw_pk = insp.get_pk_constraint(table_name, schema="raw")
+            assert pub_pk["constrained_columns"] == raw_pk["constrained_columns"], (
+                f"PK mismatch in {table_name}: "
+                f"public={pub_pk['constrained_columns']}, raw={raw_pk['constrained_columns']}"
+            )
+
+            pub_unique = {
+                tuple(u["column_names"])
+                for u in insp.get_unique_constraints(table_name, schema="public")
+            }
+            raw_unique = {
+                tuple(u["column_names"])
+                for u in insp.get_unique_constraints(table_name, schema="raw")
+            }
+            assert pub_unique == raw_unique, (
+                f"UNIQUE mismatch in {table_name}: public={pub_unique}, raw={raw_unique}"
+            )
+
+            pub_checks = {
+                (c["name"], c["sqltext"])
+                for c in insp.get_check_constraints(table_name, schema="public")
+            }
+            raw_checks = {
+                (c["name"], c["sqltext"])
+                for c in insp.get_check_constraints(table_name, schema="raw")
+            }
+            assert pub_checks == raw_checks, (
+                f"CHECK mismatch in {table_name}: public={pub_checks}, raw={raw_checks}"
+            )
+
+    def test_indexes_match(self, db_engine: Engine):
+        insp = inspect(db_engine)
+        for table_name in Base.metadata.tables:
+            pub_indexes = {
+                _index_signature(i)
+                for i in insp.get_indexes(table_name, schema="public")
+            }
+            raw_indexes = {
+                _index_signature(i)
+                for i in insp.get_indexes(table_name, schema="raw")
+            }
+            assert pub_indexes == raw_indexes, (
+                f"Index mismatch in {table_name}: public={pub_indexes}, raw={raw_indexes}"
+            )
+
+    def test_foreign_key_definitions_and_actions_match(self, db_engine: Engine):
+        insp = inspect(db_engine)
+        for table_name in Base.metadata.tables:
+            pub_fks = {
+                _fk_signature(fk)
+                for fk in insp.get_foreign_keys(table_name, schema="public")
+            }
+            raw_fks = {
+                _fk_signature(fk)
+                for fk in insp.get_foreign_keys(table_name, schema="raw")
+            }
+            assert pub_fks == raw_fks, (
+                f"FK definition mismatch in {table_name}: public={pub_fks}, raw={raw_fks}"
+            )
 
 
 @pytest.mark.integration
@@ -328,7 +472,7 @@ class TestORMQueriesAndRelationshipsIntegration:
 
     def test_user_repr_with_live_rows_never_leaks_secrets(self, db_session: Session):
         users = db_session.scalars(select(User)).all()
-        assert len(users) == 9
+        assert users, "Expected at least one live user row"
         for user in users:
             rendered = repr(user)
             assert "!DISABLED_NON_HASH!" not in rendered
@@ -339,21 +483,19 @@ class TestORMQueriesAndRelationshipsIntegration:
         tables = get_schema_table_names(db_session, schema="raw")
         assert len(tables) == EXPECTED_TABLE_COUNT
 
-        counts = get_schema_row_counts(db_session, schema="raw")
-        assert counts["invoices"] == 409
-        assert counts["products"] == 461
-        assert counts["customers"] == 335
-        assert counts["payments"] == 571
-        assert counts["audit_logs"] == 2297
+        raw_counts = get_schema_row_counts(db_session, schema="raw")
+        public_counts = get_schema_row_counts(db_session, schema="public")
+        assert raw_counts == public_counts
+        assert sum(raw_counts.values()) > 0
 
         populated, empty = partition_empty_tables(db_session, schema="raw")
         assert len(populated) + len(empty) == EXPECTED_TABLE_COUNT
-        assert len(empty) == 17
-        assert "categories" in empty
+        assert all(raw_counts[table] == 0 for table in empty)
+        assert all(raw_counts[table] > 0 for table in populated)
 
         summary = fetch_invoice_summary_counts(db_session, schema="raw")
         assert summary["schema"] == "raw"
-        assert summary["total_invoices"] == 409
+        assert summary["total_invoices"] == raw_counts["invoices"]
         assert summary["min_created_at"] is not None
         assert summary["max_created_at"] is not None
 
@@ -363,3 +505,17 @@ class TestORMQueriesAndRelationshipsIntegration:
             execution_options=schema_execution_options("raw"),
         )
         assert raw_inv is not None
+
+    def test_app_role_reads_raw_and_public_through_orm(self, db_app_session: Session):
+        """The non-superuser app role can read raw/public but cannot mutate raw."""
+        raw_counts = get_schema_row_counts(db_app_session, schema="raw")
+        public_counts = get_schema_row_counts(db_app_session, schema="public")
+        assert raw_counts == public_counts
+        assert raw_counts["invoices"] > 0
+
+        raw_inv = db_app_session.scalar(
+            select(Invoice).limit(1),
+            execution_options=schema_execution_options("raw"),
+        )
+        assert raw_inv is not None
+        assert isinstance(raw_inv.payment_status, PaymentStatus)

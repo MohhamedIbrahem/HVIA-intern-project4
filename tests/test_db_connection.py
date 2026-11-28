@@ -15,7 +15,14 @@ from sqlalchemy import text
 from db.connection import (
     DatabaseConnectionError,
     DatabaseQueryError,
+    app_health_check,
+    async_app_health_check,
+    async_dispose_engines,
     dispose_engines,
+    get_app_async_engine,
+    get_app_async_session,
+    get_app_engine,
+    get_app_session,
     get_engine,
     get_session,
     health_check,
@@ -174,6 +181,147 @@ class TestAsync:
             count_tables(), count_tables(), count_tables(), count_tables()
         )
         assert all(r >= 42 for r in results)
+
+    def test_async_sessions_work_across_multiple_event_loops(self):
+        """Sequential asyncio.run() calls work cleanly without manual dispose_engines()."""
+        import asyncio
+
+        from db.connection import get_async_session
+
+        async def query_once():
+            async with get_async_session() as session:
+                val = await session.execute(text("SELECT COUNT(*) FROM raw.invoices"))
+                await async_dispose_engines()
+                return val.scalar()
+
+        first = asyncio.run(query_once())
+        second = asyncio.run(query_once())
+        assert first == second
+        assert first > 0
+
+    @pytest.mark.asyncio
+    async def test_async_session_rolls_back_on_error(self):
+        """Both SQLAlchemy and unexpected errors trigger async rollback cleanly."""
+        from db.connection import get_async_session
+
+        with pytest.raises(DatabaseQueryError):
+            async with get_async_session() as session:
+                await session.execute(text("SELECT * FROM nonexistent_table_async_xyz"))
+
+        with pytest.raises(RuntimeError, match="boom"):
+            async with get_async_session() as session:
+                await session.execute(text("SELECT 1"))
+                raise RuntimeError("boom")
+
+        async with get_async_session() as session:
+            assert (await session.execute(text("SELECT 1"))).scalar() == 1
+
+
+# ---------------------------------------------------------------------------
+# Integration: Non-superuser app role
+# ---------------------------------------------------------------------------
+class TestAppRole:
+
+    def test_app_health_check_returns_true(self):
+        assert app_health_check() is True
+
+    def test_app_session_uses_non_superuser_role(self):
+        from config.settings import get_settings
+
+        settings = get_settings()
+        with get_app_session() as session:
+            row = session.execute(
+                text("SELECT current_user, current_setting('is_superuser')")
+            ).one()
+        assert row[0] == settings.postgres_app_user
+        assert row[1] == "off"
+
+    def test_app_engine_uses_app_role(self):
+        from config.settings import get_settings
+
+        settings = get_settings()
+        app_engine = get_app_engine()
+        assert app_engine is not get_engine()
+        assert app_engine.url.username == settings.postgres_app_user
+
+    def test_app_session_reads_raw_and_public(self):
+        with get_app_session() as session:
+            raw_count = session.execute(text("SELECT COUNT(*) FROM raw.invoices")).scalar()
+            public_count = session.execute(text("SELECT COUNT(*) FROM public.invoices")).scalar()
+        assert raw_count == public_count
+        assert raw_count > 0
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "INSERT INTO raw.branches SELECT * FROM raw.branches LIMIT 1",
+            "UPDATE raw.branches SET id = id",
+            "DELETE FROM raw.branches WHERE FALSE",
+            "TRUNCATE TABLE raw.audit_logs",
+        ],
+    )
+    def test_app_session_cannot_mutate_raw(self, statement: str):
+        with pytest.raises(
+            DatabaseQueryError, match="permission denied|immutable"
+        ), get_app_session() as session:
+            session.execute(text(statement))
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "CREATE TABLE raw._test_app_forbidden (id int)",
+            "DROP TABLE raw.branches",
+            "ALTER TABLE raw.branches DISABLE TRIGGER ALL",
+            "ALTER SCHEMA raw OWNER TO hvia_app",
+        ],
+    )
+    def test_app_session_cannot_change_raw_definition(self, statement: str):
+        with pytest.raises(
+            DatabaseQueryError, match="permission denied|must be owner"
+        ), get_app_session() as session:
+            session.execute(text(statement))
+
+    def test_app_session_cannot_write_public(self):
+        with pytest.raises(
+            DatabaseQueryError, match="permission denied"
+        ), get_app_session() as session:
+            session.execute(text("DELETE FROM public.branches WHERE FALSE"))
+
+    def test_dispose_engines_resets_app_engine(self):
+        first = get_app_engine()
+        dispose_engines()
+        second = get_app_engine()
+        assert first is not second
+
+    def test_missing_app_password_raises_connection_error(self, monkeypatch):
+        """Missing APP_DATABASE_URL / POSTGRES_APP_PASSWORD raises DatabaseConnectionError."""
+        from config.settings import Settings, get_settings
+
+        get_settings.cache_clear()
+        s = Settings(
+            _env_file=None,
+            POSTGRES_USER="hvia_admin",
+            POSTGRES_PASSWORD="dummy_password",
+            POSTGRES_DB="amira_training_lab",
+            POSTGRES_APP_PASSWORD=None,
+            APP_DATABASE_URL=None,
+        )
+        monkeypatch.setattr("db.connection.get_settings", lambda: s)
+        dispose_engines()
+        with pytest.raises(DatabaseConnectionError, match="APP_DATABASE_URL"):
+            get_app_engine()
+        with pytest.raises(DatabaseConnectionError, match="APP_DATABASE_URL"):
+            get_app_async_engine()
+
+    @pytest.mark.asyncio
+    async def test_async_app_health_check(self):
+        assert await async_app_health_check() is True
+
+    @pytest.mark.asyncio
+    async def test_async_app_session_reads_raw(self):
+        async with get_app_async_session() as session:
+            result = await session.execute(text("SELECT COUNT(*) FROM raw.invoices"))
+            assert result.scalar() > 0
 
 
 # ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@ Provides:
 - Non-skipping `-m integration` / `HVIA_REQUIRE_INTEGRATION=1` gate enforcement
 - Session-scoped environment defaults
 - Session-scoped PostgreSQL engine & factory + savepoint-isolated `db_session`
+- Non-superuser app-role engine/session (`db_app_engine`, `db_app_session`)
 - Pydantic synthetic data factories (`customer_factory`, `product_factory`, `invoice_factory`, `payment_factory`)
 - Configurable offline `mock_ollama` fixture
 - Temporary log and report directory fixtures
@@ -138,6 +139,26 @@ def db_session(db_engine: Engine) -> Generator[Session, None, None]:
         if outer_tx.is_active:
             outer_tx.rollback()
         connection.close()
+
+
+@pytest.fixture(scope="session")
+def db_app_engine(db_engine: Engine) -> Generator[Engine, None, None]:
+    """Session-scoped engine bound to the non-superuser `hvia_app` role."""
+    from db.connection import get_app_engine
+
+    engine = get_app_engine()
+    yield engine
+
+
+@pytest.fixture
+def db_app_session(db_app_engine: Engine) -> Generator[Session, None, None]:
+    """Read-only session bound to the non-superuser application role."""
+    session = Session(bind=db_app_engine, expire_on_commit=False)
+    try:
+        yield session
+    finally:
+        session.rollback()
+        session.close()
 
 
 # ---------------------------------------------------------------------------

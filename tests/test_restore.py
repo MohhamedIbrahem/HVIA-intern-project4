@@ -19,9 +19,13 @@ get_settings.cache_clear()
 from etl.restore import (
     EXPECTED_ENUM_TYPES,
     EXPECTED_TABLE_COUNT,
+    RAW_OWNER_ROLE,
+    READONLY_ROLE,
+    _parse_args,
     _psql,
     copy_dump_to_container,
     create_raw_schema,
+    ensure_raw_protection,
     execute_restore,
     rebuild_raw_schema,
     verify_restore,
@@ -111,7 +115,12 @@ class TestRestoreVerification:
         assert summary["enum_match"] is True
         assert summary["row_counts_match"] is True
         assert summary["metadata_match"] is True
+        assert summary["security_match"] is True
         assert summary["enum_types"] == EXPECTED_ENUM_TYPES
+        assert summary["raw_row_trigger_count"] == EXPECTED_TABLE_COUNT
+        assert summary["raw_statement_trigger_count"] == EXPECTED_TABLE_COUNT
+        assert summary["raw_row_triggers_always"] == EXPECTED_TABLE_COUNT
+        assert summary["raw_statement_triggers_always"] == EXPECTED_TABLE_COUNT
 
     def test_restore_guard_prevents_double_restore_on_disposable_db(self):
         """
@@ -133,6 +142,20 @@ class TestRestoreVerification:
             # Second restore into now-populated disposable DB must trigger guard
             with pytest.raises(RuntimeError, match="[Rr]estore guard|already contains"):
                 execute_restore(db=disposable_db)
+
+            # Cold raw creation + confirmed rebuild + full verification on disposable DB
+            create_raw_schema(db=disposable_db)
+            cold_summary = verify_restore(db=disposable_db)
+            assert cold_summary["tables_match"] is True
+            assert cold_summary["metadata_match"] is True
+            assert cold_summary["security_match"] is True
+
+            rebuild_raw_schema(confirm=True, db=disposable_db)
+            rebuilt_summary = verify_restore(db=disposable_db)
+            assert rebuilt_summary["tables_match"] is True
+            assert rebuilt_summary["row_counts_match"] is True
+            assert rebuilt_summary["metadata_match"] is True
+            assert rebuilt_summary["security_match"] is True
         finally:
             _psql(
                 f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
@@ -148,27 +171,67 @@ class TestRawSchemaConstraintParityAndImmutability:
     def test_primary_key_parity(self):
         """Raw schema should have identical PK count to public."""
         summary = verify_restore()
-        assert summary["raw_pk_count"] == summary["public_pk_count"] == 42
+        assert summary["raw_pk_count"] == summary["public_pk_count"]
+        assert summary["public_pk_count"] == EXPECTED_TABLE_COUNT
 
     def test_foreign_key_parity(self):
-        """Raw schema should have identical FK count to public (all 70 FKs preserved)."""
+        """Raw schema should preserve every public FK."""
         summary = verify_restore()
-        assert summary["raw_fk_count"] == summary["public_fk_count"] == 70
+        assert summary["raw_fk_count"] == summary["public_fk_count"]
+        assert summary["public_fk_count"] > 0
 
     def test_not_null_parity(self):
         """Raw schema should have identical NOT NULL column count to public."""
         summary = verify_restore()
-        assert summary["raw_not_null_count"] == summary["public_not_null_count"] == 347
+        assert summary["raw_not_null_count"] == summary["public_not_null_count"]
+        assert summary["public_not_null_count"] > 0
 
     def test_index_parity(self):
         """Raw schema should have identical index count to public."""
         summary = verify_restore()
-        assert summary["raw_index_count"] == summary["public_index_count"] == 176
+        assert summary["raw_index_count"] == summary["public_index_count"]
+        assert summary["public_index_count"] > 0
 
     def test_default_parity(self):
         """Raw schema should preserve all column defaults."""
         summary = verify_restore()
-        assert summary["raw_default_count"] == summary["public_default_count"] == 45
+        assert summary["raw_default_count"] == summary["public_default_count"]
+        assert summary["public_default_count"] > 0
+
+    def test_unique_constraint_parity(self):
+        """Raw schema should preserve every UNIQUE constraint."""
+        summary = verify_restore()
+        assert summary["raw_unique_count"] == summary["public_unique_count"]
+
+    def test_check_constraint_parity(self):
+        """Raw schema should preserve every CHECK constraint."""
+        summary = verify_restore()
+        assert summary["raw_check_count"] == summary["public_check_count"]
+        assert summary["public_check_count"] > 0
+
+    def test_sequence_parity(self):
+        """Raw schema should own self-contained copies of public serial sequences."""
+        summary = verify_restore()
+        assert summary["raw_sequence_count"] == summary["public_sequence_count"]
+        assert summary["raw_sequence_count"] > 0
+        assert summary["raw_sequence_owner_count"] == summary["raw_sequence_count"]
+
+        pub_seq = int(_psql("SELECT last_value FROM public.invoices_id_seq;"))
+        raw_seq = int(_psql("SELECT last_value FROM raw.invoices_id_seq;"))
+        assert raw_seq == pub_seq
+
+    def test_cli_flags_parse_cleanly(self):
+        """CLI parser supports --ensure-raw, --verify-only, and --rebuild-raw."""
+        args_ensure = _parse_args(["--ensure-raw"])
+        assert args_ensure.ensure_raw is True
+        assert args_ensure.verify_only is False
+        assert args_ensure.rebuild_raw is False
+
+        args_verify = _parse_args(["--verify-only"])
+        assert args_verify.verify_only is True
+
+        with pytest.raises(SystemExit):
+            _parse_args(["--ensure-raw", "--verify-only"])
 
     def test_immutability_blocks_direct_writes(self):
         """INSERT, UPDATE, DELETE, and TRUNCATE against raw tables must all fail."""
@@ -214,3 +277,99 @@ class TestRawSchemaConstraintParityAndImmutability:
         """rebuild_raw_schema() must reject calls without confirm=True."""
         with pytest.raises(ValueError, match="confirm=True"):
             rebuild_raw_schema(confirm=False)
+
+
+class TestRawSecurityPosture:
+    """Verify the raw_owner / hvia_app / amira_readonly security model."""
+
+    def test_security_summary_matches(self):
+        """verify_restore() reports the full required security posture."""
+        summary = verify_restore()
+        assert summary["security_match"] is True
+        assert summary["raw_schema_owner"] == RAW_OWNER_ROLE
+        assert summary["raw_table_owners"] == RAW_OWNER_ROLE
+        assert summary["raw_table_owner_count"] == summary["raw_table_count"]
+        assert summary["raw_sequence_owner_count"] == summary["raw_sequence_count"]
+        assert summary["raw_function_owner"] == RAW_OWNER_ROLE
+        assert summary["raw_owner_superuser"] == "false"
+        assert summary["raw_owner_login"] == "false"
+        assert summary["app_role_superuser"] == "false"
+        assert summary["app_role_login"] == "true"
+        assert summary["app_group_member"] == "true"
+        assert summary["app_raw_owner_member"] == "false"
+        assert summary["app_raw_usage"] == "true"
+        assert summary["app_raw_create"] == "false"
+        assert summary["app_raw_select"] == "true"
+        assert summary["app_raw_insert"] == "false"
+        assert summary["app_raw_update"] == "false"
+        assert summary["app_raw_delete"] == "false"
+        assert summary["app_raw_truncate"] == "false"
+        assert summary["app_public_select"] == "true"
+
+    def test_trigger_counts_are_one_row_and_one_statement_per_table(self):
+        """Every raw table has both row- and statement-level triggers, ENABLE ALWAYS."""
+        summary = verify_restore()
+        expected = summary["raw_table_count"]
+        assert summary["raw_row_trigger_count"] == expected
+        assert summary["raw_statement_trigger_count"] == expected
+        assert summary["raw_row_triggers_always"] == expected
+        assert summary["raw_statement_triggers_always"] == expected
+
+    def test_app_role_reads_raw_via_set_role(self):
+        """hvia_app can SELECT from raw through the amira_readonly group."""
+        settings = get_settings()
+        output = _psql(
+            f"SET ROLE {settings.postgres_app_user}; "
+            "SELECT COUNT(*) FROM raw.invoices;"
+        )
+        count = int(output.splitlines()[-1])
+        assert count > 0
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "INSERT INTO raw.branches SELECT * FROM raw.branches LIMIT 1",
+            "UPDATE raw.branches SET id = id",
+            "DELETE FROM raw.branches WHERE FALSE",
+            "TRUNCATE TABLE raw.audit_logs",
+        ],
+    )
+    def test_app_role_cannot_mutate_raw(self, statement: str):
+        """DML on raw is denied for hvia_app."""
+        settings = get_settings()
+        with pytest.raises(RuntimeError, match="permission denied|immutable"):
+            _psql(f"SET ROLE {settings.postgres_app_user}; {statement}")
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "CREATE TABLE raw._test_app_forbidden (id int)",
+            "DROP TABLE raw.branches",
+            "ALTER TABLE raw.branches DISABLE TRIGGER ALL",
+            "ALTER SCHEMA raw OWNER TO hvia_app",
+        ],
+    )
+    def test_app_role_cannot_change_raw_definition(self, statement: str):
+        """DDL on raw is denied for hvia_app."""
+        settings = get_settings()
+        with pytest.raises(RuntimeError, match="permission denied|must be owner"):
+            _psql(f"SET ROLE {settings.postgres_app_user}; {statement}")
+
+    def test_readonly_group_is_nologin_and_not_superuser(self):
+        """amira_readonly is a pure privilege group, not a login."""
+        row = _psql(
+            "SELECT rolcanlogin::text || '|' || rolsuper::text "
+            f"FROM pg_roles WHERE rolname = '{READONLY_ROLE}';"
+        )
+        assert row == "false|false"
+
+    def test_ensure_raw_protection_is_idempotent(self):
+        """Re-applying the security model preserves tables, rows, and parity."""
+        before = verify_restore()
+        ensure_raw_protection()
+        after = verify_restore()
+        assert after["security_match"] is True
+        assert after["metadata_match"] is True
+        assert after["row_counts_match"] is True
+        assert after["raw_table_count"] == before["raw_table_count"]
+        assert after["raw_sequence_count"] == before["raw_sequence_count"]

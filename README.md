@@ -13,7 +13,7 @@ This repository houses the end-to-end data engineering, data quality, machine le
 
 ## Mandatory Privacy, Security & Data Integrity Principles
 
-1. **Source Data Immutability:** The original PostgreSQL dump and `raw` schema remain strictly read-only and unmodified.
+1. **Source Data Immutability:** The original PostgreSQL dump and `raw` schema remain strictly read-only. `raw` is owned by the NOLOGIN `raw_owner` role; the non-superuser `hvia_app` login gets SELECT-only access through the `amira_readonly` group; row- and statement-level triggers block INSERT/UPDATE/DELETE/TRUNCATE. Only the audited `rebuild_raw_schema(confirm=True)` path may replace `raw`.
 2. **Historical Fact Preservation:** Historical invoice unit prices and transaction totals are never overwritten with current catalog prices.
 3. **100% Local AI Only:** All LLM-assisted diagnostics run strictly locally via **Ollama** using `qwen3.5:4b` (or local `qwen3.5:9b`). Company data must **never** be sent to external APIs, cloud LLMs, or remote Ollama models (such as `kimi-k3:cloud`).
 4. **AI-Assisted & Deterministic Verification:** Deterministic Tier-1 normalization (Unicode NFC Arabic cleaning, digits, dirty phone flagging) runs unconditionally; local Ollama `qwen3.5:4b` handles Tier-2 ambiguity (product name clusters, manual-to-catalog matching). "No manual preprocessing" means no manual Excel/human record edits — never "no deterministic code." Every AI suggestion is verified by Python/SQL rules before staging writes.
@@ -26,7 +26,7 @@ This repository houses the end-to-end data engineering, data quality, machine le
 
 ### Data Pipeline Flow
 
-1. **Restore (`raw`):** Load the original PostgreSQL dump into an isolated database instance (`amira_training_lab`) with an untouched `raw` schema copy (full DDL preserved via `LIKE ... INCLUDING ALL`).
+1. **Restore (`raw`):** Load the original PostgreSQL dump into an isolated database instance (`amira_training_lab`) with an untouched `raw` schema copy (full DDL preserved via `LIKE ... INCLUDING ALL`, self-contained serial sequences, `raw_owner` ownership, and SELECT-only `hvia_app` access).
 2. **Data Quality (`Profile -> Diagnose -> Repair -> Validate -> Document`):**
    - **Tier 1 (Deterministic Rules):** Schema, completeness, Unicode NFC Arabic normalization, financial arithmetic checks, outlier detection, and referential integrity.
    - **Tier 2 (Local AI Advisor):** Summarized metadata/pattern review via local Ollama `qwen3.5:4b` (never raw PII).
@@ -63,20 +63,22 @@ This repository houses the end-to-end data engineering, data quality, machine le
 HVIA-intern-project4/
 ├── .gitignore
 ├── README.md
-├── requirements.txt
-├── docker-compose.yml              # PostgreSQL 16 service
-├── .env.example                    # Environment variable template
-├── config/                         # Settings & centralized rotating logging
-├── db/                             # Connection pooling & SQLAlchemy ORM models
-├── etl/                            # Dump restoration & raw -> staging -> analytics ETL
-├── data_quality/                   # Profiler, diagnoser, repairer, validator, reporter & rules
-├── ai/                             # Local Ollama client, prompt templates & DQ advisor
-├── analytics/                      # KPIs, pricing, RFM, retention, treasury, forecasting, anomaly
-├── dashboard/                      # Multi-page Streamlit app & reusable Plotly components
-├── tests/                          # Unit, integration, DQ, ETL, ML & negative tests
-├── docs/                           # Architecture, schema, ETL, DQ & user documentation
-├── logs/                           # Rotating log files (gitignored)
-└── reports/                        # Generated DQ & validation reports (gitignored)
+├── pytest.ini                       # Pytest markers, strict mode & async loop config
+├── requirements.txt                 # Direct Python dependencies
+├── requirements.lock.txt            # Locked reproducible environment snapshot
+├── docker-compose.yml               # PostgreSQL 16 service
+├── .env.example                     # Environment variable template
+├── config/                          # Settings & centralized rotating logging
+├── db/                              # Connection pooling & SQLAlchemy ORM models
+├── etl/                             # Dump restoration & raw -> staging -> analytics ETL
+├── data_quality/                    # Profiler, diagnoser, repairer, validator, reporter & rules
+├── ai/                              # Local Ollama client, prompt templates & DQ advisor
+├── analytics/                       # KPIs, pricing, RFM, retention, treasury, forecasting, anomaly
+├── dashboard/                       # Multi-page Streamlit app & reusable Plotly components
+├── tests/                           # Unit, integration, DQ, ETL, ML & negative tests
+├── docs/                            # Architecture, schema, ETL, DQ & user documentation
+├── logs/                            # Rotating log files (gitignored)
+└── reports/                         # Generated DQ & validation reports (gitignored)
 ```
 
 ---
@@ -88,16 +90,19 @@ HVIA-intern-project4/
 ```bash
 conda create -n hvia_task04 python=3.12 -y
 conda activate hvia_task04
-pip install -r requirements.txt
-# Or for exact reproducible versions:
-# pip install -r requirements.lock.txt
+# Reproducible install (recommended):
+pip install -r requirements.lock.txt
+# Or, to intentionally re-resolve versions:
+# pip install -r requirements.txt
 ```
 
 ### 2. Configure Environment Variables
 
 ```bash
 cp .env.example .env
-# Edit .env with your actual PostgreSQL password (use POSTGRES_PORT=5433 if a local PostgreSQL occupies 5432)
+# Set POSTGRES_PASSWORD for the hvia_admin restore/ETL role and
+# POSTGRES_APP_PASSWORD for the non-superuser hvia_app runtime role.
+# Use POSTGRES_PORT=5433 if a local PostgreSQL already occupies 5432.
 ```
 
 ### 3. Start PostgreSQL
@@ -109,12 +114,31 @@ docker compose up -d postgres
 ### 4. Restore the Database
 
 ```bash
+# Initial restore into an empty database (protected by $student_restore_guard$):
 python -m etl.restore
 # or with a specific dump file:
 python -m etl.restore path/to/dump.sql
-# explicit destructive raw rebuild only with confirmation flag:
+
+# Non-destructive repair/verification on an already-restored database:
+python -m etl.restore --ensure-raw
+python -m etl.restore --verify-only
+
+# Explicit destructive raw rebuild only with confirmation flag:
 python -m etl.restore --rebuild-raw --confirm
 ```
+
+Re-running `python -m etl.restore` on an already-populated database stops safely at `$student_restore_guard$`. Use `--ensure-raw` on an existing database to non-destructively create missing `raw` objects, synchronize sequences/roles, and enforce immutability triggers without dropping existing `raw` tables.
+
+### Database Roles & Raw Protection
+
+| Role | Login | Purpose | Key privileges |
+|---|---|---|---|
+| `hvia_admin` | Yes (superuser) | Restore, ETL, migrations, verification | Owns `public`; may explicitly rebuild `raw` |
+| `hvia_app` | Yes (non-superuser) | Application/runtime queries | SELECT on `public` and `raw` through `amira_readonly`; no DDL/DML |
+| `raw_owner` | No | Owns the immutable snapshot | Owns `raw` schema, tables, sequences, indexes, and trigger function |
+| `amira_readonly` | No | NOLOGIN privilege group | USAGE on `public`/`raw`; SELECT on tables |
+
+Application code should use `get_app_session()` / `get_app_async_session()`; restore, ETL, and admin tests use `get_session()` / `get_async_session()`. The `raw` schema has 42 row-level and 42 statement-level `ENABLE ALWAYS` triggers, so writes are blocked for normal sessions (including table owners) and even when `session_replication_role=replica`. A PostgreSQL superuser can still explicitly disable/drop triggers or drop the schema; that is reserved for the audited rebuild path.
 
 ### 5. Verify Local Ollama Setup
 
@@ -129,8 +153,8 @@ ollama list
 ## Running Tests
 
 ```bash
-# Run all tests
-pytest tests/ -v
+# Full suite with a hard integration gate (fails if PostgreSQL is down)
+HVIA_REQUIRE_INTEGRATION=1 pytest tests/ -v
 
 # Integration tests only (requires running PostgreSQL container)
 pytest tests/ -v -m integration
@@ -142,16 +166,18 @@ pytest tests/ -v -m "not integration"
 pytest --cov=. --cov-report=term-missing
 ```
 
+Current Phase 1 suite: **136 tests** (59 unit, 77 integration), including app-role privilege tests, public/raw definition and sequence parity, loop-safe async lifecycle checks, ORM reflection parity, and security-posture verification.
+
 ---
 
 ## Project Status
 
-- **Phase 1 (Foundation & Infrastructure):** `COMPLETED` (7/7 tasks — 85 tests passing, `ruff` clean)
+- **Phase 1 (Foundation & Infrastructure):** `COMPLETED` (7/7 tasks — 136 tests passing, `ruff` clean, tagged `phase-1-complete`)
   - P1-T01 Repository Hygiene — ✅ Done (`a14cc19`)
   - P1-T02 Docker + Conda — ✅ Done (`8fee081`)
-  - P1-T03 Settings & Logging — ✅ Done (`8fee081` + `e290431`)
-  - P1-T04 SQL Restore & Immutable `raw` Schema — ✅ Done (`f0a2078` + `e290431`)
-  - P1-T05 Database Connection Pool & Async Engine — ✅ Done (`e290431`)
-  - P1-T06 42-Table ORM Models & Query Helpers (`db/models.py`, `db/queries.py`) — ✅ Done
-  - P1-T07 Test Infrastructure, Synthetic Factories & Mock Ollama (`tests/conftest.py`, `tests/fixtures/`) — ✅ Done
+  - P1-T03 Settings & Logging — ✅ Done (`8fee081` + Phase 1 hardening)
+  - P1-T04 SQL Restore & Immutable `raw` Schema — ✅ Done (`f0a2078` + Phase 1 hardening; `raw_owner`/`hvia_app` role split, sequence isolation, 84 `ENABLE ALWAYS` triggers, `--ensure-raw`/`--verify-only`)
+  - P1-T05 Database Connection Pool & Async Engine — ✅ Done (`e290431` + Phase 1 hardening; admin and app-role engines, loop-safe async pools)
+  - P1-T06 42-Table ORM Models & Query Helpers (`db/models.py`, `db/queries.py`) — ✅ Done (`99bc738`)
+  - P1-T07 Test Infrastructure, Synthetic Factories & Mock Ollama (`tests/conftest.py`, `tests/fixtures/`) — ✅ Done (`b2bf2ba` + Phase 1 hardening)
 - **Phase 2–6:** Pending (`P2-T01` Schema Inspector is next) — See implementation plan.

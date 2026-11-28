@@ -20,12 +20,15 @@ from config.settings import get_settings
 # PII / Secret Patterns to Redact
 # ---------------------------------------------------------------------------
 _SENSITIVE_PATTERNS: list[tuple[re.Pattern, str]] = [
-    # Database URLs with passwords: postgresql://user:SECRET@host
-    (re.compile(r"(postgresql(?:\+\w+)?://\w+:)[^@]+(@)"), r"\1***\2"),
+    # Database URLs with passwords: postgresql://user:SECRET@host (supports non-\w users)
+    (re.compile(r"(postgresql(?:\+\w+)?://[^:/@\s]+:)[^\s@]+(@)"), r"\1***\2"),
     # Generic password= or password: values
     (re.compile(r"(password\s*[=:]\s*)\S+", re.IGNORECASE), r"\1***"),
-    # Egyptian phone numbers (01x-xxxx-xxxx patterns)
-    (re.compile(r"\b(01[0-9])[- ]?(\d{4})[- ]?(\d{4})\b"), r"\1****\3"),
+    # Egyptian phone numbers (local 01x-xxxx-xxxx and +20 / 0020 prefixes)
+    (
+        re.compile(r"(?<![\d.])((?:\+?20|0020)[- ]?0?1[0-9]|01[0-9])[- ]?(\d{4})[- ]?(\d{4})(?!\d)"),
+        r"\1****\3",
+    ),
     # Email addresses
     (re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b"), r"***@***.***"),
     # Generic token/secret/key patterns
