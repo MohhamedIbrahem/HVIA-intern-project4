@@ -69,7 +69,7 @@ HVIA-intern-project4/
 ├── docker-compose.yml               # PostgreSQL 16 service
 ├── .env.example                     # Environment variable template
 ├── config/                          # Settings & centralized rotating logging
-├── db/                              # Connection pooling & SQLAlchemy ORM models
+├── db/                              # Connection pooling, SQLAlchemy ORM models & catalog inspector
 ├── etl/                             # Dump restoration & raw -> staging -> analytics ETL
 ├── data_quality/                    # Profiler, diagnoser, repairer, validator, reporter & rules
 ├── ai/                              # Local Ollama client, prompt templates & DQ advisor
@@ -166,18 +166,21 @@ pytest tests/ -v -m "not integration"
 pytest --cov=. --cov-report=term-missing
 ```
 
-Current Phase 1 suite: **141 tests** (65 unit, 76 integration), including app-role privilege tests, public/raw definition and sequence parity, isolated schema sessions, loop-safe async lifecycle checks, ORM reflection parity, and security-posture verification.
+Current suite: **150 tests** (69 unit, 81 integration), covering config/PII security, app-role privileges, public/raw definition and sequence parity, isolated schema sessions, loop-safe async lifecycle, ORM reflection parity, and catalog schema inspection.
 
 ---
 
 ## Project Status
 
-- **Phase 1 (Foundation & Infrastructure):** `COMPLETED` (7/7 tasks — 141 tests passing, 94% coverage, `ruff` clean, tagged `phase-1-complete`)
+- **Phase 1 (Foundation & Infrastructure):** `COMPLETED` (7/7 tasks — merged to `main` in PR #3 `d7b6a0a`, tagged `phase-1-complete`)
   - P1-T01 Repository Hygiene — ✅ Done (`a14cc19`)
   - P1-T02 Docker + Conda — ✅ Done (`8fee081`)
-  - P1-T03 Settings & Logging — ✅ Done (`8fee081` + Phase 1 hardening)
-  - P1-T04 SQL Restore & Immutable `raw` Schema — ✅ Done (`f0a2078` + Phase 1 hardening; `raw_owner`/`hvia_app` role split, sequence isolation, 84 `ENABLE ALWAYS` triggers, `--ensure-raw`/`--verify-only`)
-  - P1-T05 Database Connection Pool & Async Engine — ✅ Done (`e290431` + Phase 1 hardening; admin and app-role engines, loop-safe async pools)
-  - P1-T06 42-Table ORM Models & Query Helpers (`db/models.py`, `db/queries.py`) — ✅ Done (`99bc738`)
-  - P1-T07 Test Infrastructure, Synthetic Factories & Mock Ollama (`tests/conftest.py`, `tests/fixtures/`) — ✅ Done (`b2bf2ba` + Phase 1 hardening)
-- **Phase 2–6:** Pending (`P2-T01` Schema Inspector is next) — See implementation plan.
+  - P1-T03 Settings & Logging — ✅ Done (`8fee081` + `9fba125` + `b4c1063`)
+  - P1-T04 SQL Restore & Immutable `raw` Schema — ✅ Done (`f0a2078` + `9fba125` + `b4c1063`; `raw_owner`/`hvia_app` role split, sequence isolation, 84 `ENABLE ALWAYS` triggers, `--ensure-raw`/`--verify-only`)
+  - P1-T05 Database Connection Pool & Async Engine — ✅ Done (`e290431` + `9fba125`; admin and app-role engines, loop-safe async pools)
+  - P1-T06 42-Table ORM Models & Query Helpers (`db/models.py`, `db/queries.py`) — ✅ Done (`99bc738` + `b4c1063`)
+  - P1-T07 Test Infrastructure, Synthetic Factories & Mock Ollama (`tests/conftest.py`, `tests/fixtures/`) — ✅ Done (`b2bf2ba` + `9fba125` + `b4c1063`)
+- **Phase 2 (Data Profiling & Quality Diagnosis):** `IN_PROGRESS` (1/6 tasks — 150/150 tests passing, `ruff` clean)
+  - P2-T01 Schema, Constraint & Relationship Inspector (`db/inspector.py`, `docs/schema_documentation.md`) — ✅ Done (`feature/p2-t01-schema-inspector`)
+  - `P2-T02` Concurrent Automated Data Profiler is next
+- **Phase 3–6:** Pending — See implementation plan.
