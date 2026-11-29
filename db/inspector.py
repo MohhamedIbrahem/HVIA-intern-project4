@@ -879,7 +879,7 @@ def render_schema_markdown(metadata: SchemaMetadata) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _atomic_write_text(target: Path, content: str) -> Path:
+def atomic_write_text(target: Path, content: str) -> Path:
     """Write UTF-8 text atomically via a temporary file in the same directory."""
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
@@ -894,13 +894,16 @@ def _atomic_write_text(target: Path, content: str) -> Path:
     return target
 
 
+_atomic_write_text = atomic_write_text
+
+
 def write_schema_json(
     metadata: SchemaMetadata,
     output_path: Path | None = None,
 ) -> Path:
     """Serialize `SchemaMetadata` cleanly to `reports/schema_metadata.json`."""
     target = output_path or DEFAULT_JSON_REPORT_PATH
-    _atomic_write_text(target, metadata.model_dump_json(indent=2))
+    atomic_write_text(target, metadata.model_dump_json(indent=2))
     logger.info("Wrote schema metadata JSON -> %s", target)
     return target
 
@@ -911,7 +914,7 @@ def write_schema_markdown(
 ) -> Path:
     """Render and save schema documentation Markdown to `docs/schema_documentation.md`."""
     target = output_path or DEFAULT_MARKDOWN_DOC_PATH
-    _atomic_write_text(target, render_schema_markdown(metadata))
+    atomic_write_text(target, render_schema_markdown(metadata))
     logger.info("Wrote schema documentation Markdown -> %s", target)
     return target
 
