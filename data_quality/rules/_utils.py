@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -61,14 +62,16 @@ def format_safe_record_id(row: Mapping[str, Any], pk_cols: list[str], row_idx: i
             return redact_pk_value(col, raw_pk)
         return raw_pk
 
-    parts: list[str] = []
+    parts: list[Any] = []
     for col in pk_cols:
         raw_val = row[col]
         if is_sensitive_pk_column(col) and raw_val is not None:
             parts.append(redact_pk_value(col, raw_val))
+        elif raw_val is None or isinstance(raw_val, (int, float, bool)):
+            parts.append(raw_val)
         else:
             parts.append(str(raw_val))
-    return ":".join(parts)
+    return json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
 
 
 def classify_scan_error(exc: Exception) -> str:

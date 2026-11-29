@@ -21,15 +21,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+import numpy as np
+from pydantic import BaseModel, Field, model_validator
 from rapidfuzz import fuzz, process
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
@@ -57,6 +59,8 @@ DEFAULT_DUPLICATES_MD_PATH = PROJECT_ROOT / "reports" / "dq_duplicates.md"
 
 DEFAULT_DUPLICATE_THRESHOLD = 88.0
 DEFAULT_CATALOG_MATCH_THRESHOLD = 85.0
+_DEFAULT_FUZZY_BLOCK_SIZE = 512
+_COL_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 DuplicateMatchRule = Literal["exact_normalized_arabic", "fuzzy_arabic_token_sort"]
 CatalogMatchRule = Literal["exact_normalized_catalog", "fuzzy_arabic_catalog"]
@@ -205,10 +209,102 @@ class DuplicateScanReport(BaseModel):
     orphan_counts_by_relation: dict[str, int] = Field(default_factory=dict)
     errors: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _populate_missing_count_maps(self) -> DuplicateScanReport:
+        """Keep aggregate count maps aligned with finding lists."""
+        dup_by_tbl, phone_by_code, phone_by_tbl, orphan_by_rel = _summarize_scan_counts(
+            self.duplicate_clusters,
+            self.dirty_phones,
+            self.orphan_references,
+        )
+        self.duplicate_counts_by_table = dup_by_tbl
+        self.dirty_phone_counts_by_code = phone_by_code
+        self.dirty_phone_counts_by_table = phone_by_tbl
+        self.orphan_counts_by_relation = orphan_by_rel
+        return self
+
 
 # ---------------------------------------------------------------------------
 # Internal Helpers
 # ---------------------------------------------------------------------------
+def _validate_threshold(value: float, name: str = "threshold") -> float:
+    """Validate finite `[0, 100]` similarity threshold values."""
+    if isinstance(value, bool) or not math.isfinite(value) or not 0.0 <= value <= 100.0:
+        raise ValueError(f"{name} must be a finite number between 0 and 100, got {value!r}")
+    return float(value)
+
+
+def _summarize_scan_counts(
+    clusters: Sequence[DuplicateCluster],
+    dirty_phones: Sequence[DirtyIdentifierIssue],
+    orphans: Sequence[OrphanReferenceFinding],
+) -> tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]]:
+    """Aggregate finding counts by table, phone issue code, and orphan relation."""
+    dup_by_table = Counter(c.table_name or "unknown" for c in clusters)
+    phone_by_code = Counter(p.issue_code for p in dirty_phones)
+    phone_by_table = Counter(p.table_name or "unknown" for p in dirty_phones)
+    orphan_by_rel = Counter(
+        f"{o.child_table}.{o.child_column} -> {o.parent_table}.{o.parent_column}"
+        for o in orphans
+    )
+    return (
+        dict(sorted(dup_by_table.items())),
+        dict(sorted(phone_by_code.items())),
+        dict(sorted(phone_by_table.items())),
+        dict(sorted(orphan_by_rel.items())),
+    )
+
+
+def _iter_upper_cdist_blocks(
+    keys: Sequence[str],
+    *,
+    score_cutoff: float | None,
+    block_size: int = _DEFAULT_FUZZY_BLOCK_SIZE,
+) -> Iterator[tuple[int, int, np.ndarray]]:
+    """Yield `(start_i, start_j, scores_f64)` for upper-triangle bounded blocks."""
+    if block_size < 1:
+        raise ValueError(f"block_size must be >= 1, got {block_size}")
+    n = len(keys)
+    for start_i in range(0, n, block_size):
+        end_i = min(start_i + block_size, n)
+        block_i = keys[start_i:end_i]
+        for start_j in range(start_i, n, block_size):
+            end_j = min(start_j + block_size, n)
+            block_j = keys[start_j:end_j]
+            scores = process.cdist(
+                block_i,
+                block_j,
+                scorer=fuzz.token_sort_ratio,
+                score_cutoff=score_cutoff,
+                dtype=np.float64,
+            )
+            yield start_i, start_j, scores
+
+
+def _min_pairwise_similarity(
+    keys: Sequence[str],
+    *,
+    block_size: int = _DEFAULT_FUZZY_BLOCK_SIZE,
+) -> float:
+    """Compute true minimum pairwise `token_sort_ratio` across all key pairs `i < j`."""
+    if len(keys) < 2:
+        return 100.0
+    min_score = 100.0
+    for start_i, start_j, scores in _iter_upper_cdist_blocks(
+        keys,
+        score_cutoff=None,
+        block_size=block_size,
+    ):
+        if start_i == start_j:
+            block_len = scores.shape[0]
+            if block_len < 2:
+                continue
+            rows, cols = np.triu_indices(block_len, k=1)
+            block_min = float(scores[rows, cols].min())
+        else:
+            block_min = float(scores.min())
+        min_score = min(min_score, block_min)
+    return min_score
 def _sort_key_mixed_id(val: int | str) -> tuple[int, int, str]:
     """Sort integer PKs numerically before string PKs."""
     if isinstance(val, int) and not isinstance(val, bool):
@@ -273,33 +369,39 @@ def cluster_duplicate_records(
     id_column: str = "id",
     value_column: str | None = None,
     threshold: float = DEFAULT_DUPLICATE_THRESHOLD,
+    block_size: int = _DEFAULT_FUZZY_BLOCK_SIZE,
 ) -> list[DuplicateCluster]:
     """
     Detect candidate exact-normalized and fuzzy Arabic duplicate clusters via `rapidfuzz`.
 
     Accepts sequences of `(record_id, value)`, sequences of dicts/mappings, or a pandas
     DataFrame. Returns `[]` for empty or single-row inputs. Never mutates records or exposes
-    raw PII strings in cluster outputs.
+    raw PII strings (including sensitive `id_column` values) in cluster outputs.
     """
-    if not 0.0 <= threshold <= 100.0:
-        raise ValueError(f"threshold must be between 0 and 100, got {threshold}")
+    threshold = _validate_threshold(threshold, name="threshold")
+    if block_size < 1:
+        raise ValueError(f"block_size must be >= 1, got {block_size}")
 
     val_col = value_column or column_name
     pairs = _coerce_record_pairs(records, id_column=id_column, value_column=val_col)
     if len(pairs) < 2:
         return []
 
+    redact_ids = is_sensitive_pk_column(id_column)
     by_key: dict[str, list[int | str]] = defaultdict(list)
     for rec_id, raw_val in pairs:
+        safe_id: int | str = (
+            redact_pk_value(id_column, rec_id) if (redact_ids and rec_id is not None) else rec_id
+        )
         key = normalize_arabic_for_matching(raw_val, fold_numerals=True)
         if key:
-            by_key[key].append(rec_id)
+            by_key[key].append(safe_id)
 
     unique_keys = sorted(by_key.keys())
     if not unique_keys:
         return []
 
-    # Union-Find across unique canonical keys
+    # Union-Find across unique canonical keys using bounded float64 cdist blocks
     n = len(unique_keys)
     parent = list(range(n))
     component_min_score: dict[int, float] = {i: 100.0 for i in range(n)}
@@ -321,17 +423,17 @@ def cluster_duplicate_records(
         component_min_score[ra] = min(component_min_score[ra], component_min_score[rb], score)
 
     if n >= 2:
-        scores = process.cdist(
+        for start_i, start_j, scores in _iter_upper_cdist_blocks(
             unique_keys,
-            unique_keys,
-            scorer=fuzz.token_sort_ratio,
             score_cutoff=threshold,
-        )
-        for i in range(n):
-            for j in range(i + 1, n):
-                sc = float(scores[i, j])
-                if sc >= threshold:
-                    _union(i, j, sc)
+            block_size=block_size,
+        ):
+            loc_i, loc_j = np.nonzero(scores >= threshold)
+            for li, lj in zip(loc_i.tolist(), loc_j.tolist(), strict=True):
+                gi = start_i + li
+                gj = start_j + lj
+                if gi < gj:
+                    _union(gi, gj, float(scores[li, lj]))
 
     comp_keys: dict[int, list[int]] = defaultdict(list)
     for idx in range(n):
@@ -350,13 +452,18 @@ def cluster_duplicate_records(
         if len(key_indices) == 1:
             sim = 100.0
             rule: DuplicateMatchRule = "exact_normalized_arabic"
-        else:
+        elif len(key_indices) == 2:
             sim = round(component_min_score[root], 2)
+            rule = "fuzzy_arabic_token_sort"
+        else:
+            comp_key_strs = [unique_keys[idx] for idx in key_indices]
+            sim = round(_min_pairwise_similarity(comp_key_strs, block_size=block_size), 2)
             rule = "fuzzy_arabic_token_sort"
         raw_clusters.append((member_ids, rep_key, sim, rule))
 
     raw_clusters.sort(key=lambda item: _sort_key_mixed_id(item[0][0]))
     prefix = table_name or "records"
+    col_slug = _COL_SLUG_RE.sub("_", column_name.lower()).strip("_") or "col"
 
     clusters: list[DuplicateCluster] = []
     for seq_idx, (member_ids, rep_key, sim, rule) in enumerate(raw_clusters, start=1):
@@ -364,7 +471,7 @@ def cluster_duplicate_records(
         tier: RepairTier = "Tier 1 Auto" if rule == "exact_normalized_arabic" else "Tier 2 AI-Assist"
         clusters.append(
             DuplicateCluster(
-                cluster_id=f"dup_{prefix}_{seq_idx:04d}",
+                cluster_id=f"dup_{prefix}_{col_slug}_{seq_idx:04d}",
                 table_name=table_name,
                 column_name=column_name,
                 record_ids=member_ids,
@@ -451,9 +558,9 @@ def analyze_phone_number(
 
     compact = _PHONE_STRIP_RE.sub("", cleaned)
     lowered = compact.casefold()
-    digits = "".join(ch for ch in compact if ch.isdigit())
+    raw_digits = "".join(ch for ch in compact if "0" <= ch <= "9")
 
-    if lowered in _PLACEHOLDER_STRINGS or not digits:
+    if lowered in _PLACEHOLDER_STRINGS or not raw_digits:
         return DirtyIdentifierIssue(
             table_name=table_name,
             column_name=column_name,
@@ -461,8 +568,8 @@ def analyze_phone_number(
             issue_code="PLACEHOLDER_STRING",
             severity="HIGH",
             repair_tier="Tier 3 Human",
-            digit_count=len(digits),
-            diagnostic_summary=f"{loc} holds placeholder/non-phone token (digits={len(digits)})",
+            digit_count=len(raw_digits),
+            diagnostic_summary=f"{loc} holds placeholder/non-phone token (digits={len(raw_digits)})",
         )
 
     if any(ch.isalpha() for ch in compact):
@@ -473,10 +580,25 @@ def analyze_phone_number(
             issue_code="INVALID_EGYPTIAN_MOBILE_FORMAT",
             severity="MEDIUM",
             repair_tier="Tier 3 Human",
-            digit_count=len(digits),
-            diagnostic_summary=f"{loc} contains alphabetic characters (digits={len(digits)})",
+            digit_count=len(raw_digits),
+            diagnostic_summary=f"{loc} contains alphabetic characters (digits={len(raw_digits)})",
         )
 
+    valid_plus = "+" not in compact or (compact.count("+") == 1 and compact.startswith("+20"))
+    digit_body = compact.removeprefix("+")
+    if not valid_plus or not digit_body or not all("0" <= ch <= "9" for ch in digit_body):
+        return DirtyIdentifierIssue(
+            table_name=table_name,
+            column_name=column_name,
+            record_id=record_id,
+            issue_code="INVALID_EGYPTIAN_MOBILE_FORMAT",
+            severity="MEDIUM",
+            repair_tier="Tier 3 Human",
+            digit_count=len(raw_digits),
+            diagnostic_summary=f"{loc} contains unsupported characters or prefix (digits={len(raw_digits)})",
+        )
+
+    digits = digit_body
     norm_digits = _normalize_egyptian_digits(digits)
     if _is_repeated_or_test_digits(norm_digits):
         return DirtyIdentifierIssue(
@@ -518,8 +640,7 @@ def match_manual_entries_to_catalog(
     Match unlinked manual entries `(source_table, source_record_id, name)` against
     catalog products `(product_id, name)` using normalized Arabic keys and `rapidfuzz`.
     """
-    if not 0.0 <= threshold <= 100.0:
-        raise ValueError(f"threshold must be between 0 and 100, got {threshold}")
+    threshold = _validate_threshold(threshold, name="threshold")
 
     catalog_by_key: dict[str, list[int]] = defaultdict(list)
     for prod_id, prod_name in catalog_rows:
@@ -541,6 +662,14 @@ def match_manual_entries_to_catalog(
 
         if src_key in catalog_by_key:
             prod_ids = sorted(set(catalog_by_key[src_key]))
+            exact_tier: RepairTier = "Tier 1 Auto" if len(prod_ids) == 1 else "Tier 2 AI-Assist"
+            exact_summary = (
+                f"{src_table}#{src_id} matches catalog product #{prod_ids[0]} "
+                f"exactly after Arabic normalization (score=100.0, hash={key_hash})"
+                if len(prod_ids) == 1
+                else f"{src_table}#{src_id} matches {len(prod_ids)} catalog products {prod_ids} "
+                f"with identical normalized name — requires review (score=100.0, hash={key_hash})"
+            )
             matches.append(
                 ManualCatalogMatchCandidate(
                     source_table=src_table,
@@ -549,12 +678,9 @@ def match_manual_entries_to_catalog(
                     candidate_product_ids=prod_ids,
                     similarity_score=100.0,
                     match_rule="exact_normalized_catalog",
-                    repair_tier="Tier 1 Auto",
+                    repair_tier=exact_tier,
                     source_key_hash=key_hash,
-                    diagnostic_summary=(
-                        f"{src_table}#{src_id} matches catalog product #{prod_ids[0]} "
-                        f"exactly after Arabic normalization (score=100.0, hash={key_hash})"
-                    ),
+                    diagnostic_summary=exact_summary,
                 )
             )
             continue
@@ -681,6 +807,12 @@ def scan_schema_duplicates(
     Run duplicate clustering, dirty phone checks, manual-to-catalog matching, and
     cross-table ID orphan checks across `schema` cleanly without mutating data.
     """
+    duplicate_threshold = _validate_threshold(duplicate_threshold, name="duplicate_threshold")
+    catalog_match_threshold = _validate_threshold(
+        catalog_match_threshold,
+        name="catalog_match_threshold",
+    )
+
     try:
         validate_schema_name(schema)
     except ValueError as exc:
@@ -770,6 +902,7 @@ def scan_schema_duplicates(
         # 3. Manual-to-catalog matching (`manual_product_suggestions` & `invoice_items`)
         prod_tbl = meta.tables.get("products")
         if prod_tbl is not None and not prod_tbl.is_empty:
+            catalog_rows: list[tuple[int, Any]] | None = None
             try:
                 catalog_rows_raw = _execute_in_savepoint(
                     active_session,
@@ -783,51 +916,55 @@ def scan_schema_duplicates(
                     .all(),
                 )
                 catalog_rows = [(int(r["id"]), r["name"]) for r in catalog_rows_raw]
-                manual_inputs: list[tuple[str, int | str, Any]] = []
-
-                mps_tbl = meta.tables.get("manual_product_suggestions")
-                if mps_tbl is not None and not mps_tbl.is_empty:
-                    mps_rows = _execute_in_savepoint(
-                        active_session,
-                        lambda ex: ex.execute(
-                            text(
-                                f"SELECT id, name FROM {quote_ident(schema)}.{quote_ident('manual_product_suggestions')} "
-                                "WHERE product_id IS NULL AND name IS NOT NULL ORDER BY id"
-                            )
-                        )
-                        .mappings()
-                        .all(),
-                    )
-                    manual_inputs.extend(
-                        ("manual_product_suggestions", int(r["id"]), r["name"]) for r in mps_rows
-                    )
-
-                ii_tbl = meta.tables.get("invoice_items")
-                if ii_tbl is not None and not ii_tbl.is_empty:
-                    ii_rows = _execute_in_savepoint(
-                        active_session,
-                        lambda ex: ex.execute(
-                            text(
-                                f"SELECT id, product_name FROM {quote_ident(schema)}.{quote_ident('invoice_items')} "
-                                "WHERE product_id IS NULL AND product_name IS NOT NULL ORDER BY id"
-                            )
-                        )
-                        .mappings()
-                        .all(),
-                    )
-                    manual_inputs.extend(
-                        ("invoice_items", int(r["id"]), r["product_name"]) for r in ii_rows
-                    )
-
-                catalog_matches = match_manual_entries_to_catalog(
-                    manual_inputs,
-                    catalog_rows,
-                    threshold=catalog_match_threshold,
-                )
             except Exception as exc:  # noqa: BLE001
                 err_code = classify_scan_error(exc)
-                logger.error("Manual-to-catalog matching failed (%s)", err_code)
-                errors.append(f"catalog_match: {err_code}")
+                logger.error("Catalog query failed on 'products' (%s)", err_code)
+                errors.append(f"catalog_match.products: {err_code}")
+
+            if catalog_rows is not None:
+                manual_inputs: list[tuple[str, int | str, Any]] = []
+                manual_specs = (
+                    (
+                        "manual_product_suggestions",
+                        "name",
+                        "WHERE product_id IS NULL AND name IS NOT NULL ORDER BY id",
+                    ),
+                    (
+                        "invoice_items",
+                        "product_name",
+                        "WHERE manual_product = TRUE AND product_id IS NULL AND product_name IS NOT NULL ORDER BY id",
+                    ),
+                )
+                for src_tbl, name_col, where_sql in manual_specs:
+                    src_meta = meta.tables.get(src_tbl)
+                    if src_meta is None or src_meta.is_empty:
+                        continue
+                    try:
+                        rows = _execute_in_savepoint(
+                            active_session,
+                            lambda ex, t=src_tbl, nc=name_col, w=where_sql: ex.execute(
+                                text(
+                                    f"SELECT id, {quote_ident(nc)} AS item_name "
+                                    f"FROM {quote_ident(schema)}.{quote_ident(t)} {w}"
+                                )
+                            )
+                            .mappings()
+                            .all(),
+                        )
+                        manual_inputs.extend((src_tbl, int(r["id"]), r["item_name"]) for r in rows)
+                    except Exception as exc:  # noqa: BLE001
+                        err_code = classify_scan_error(exc)
+                        logger.error(
+                            "Manual catalog source query failed on %r (%s)", src_tbl, err_code
+                        )
+                        errors.append(f"catalog_match.{src_tbl}: {err_code}")
+
+                if manual_inputs:
+                    catalog_matches = match_manual_entries_to_catalog(
+                        manual_inputs,
+                        catalog_rows,
+                        threshold=catalog_match_threshold,
+                    )
 
         # 4. Cross-table ID orphan checks
         for child_tbl, child_col, parent_tbl, parent_col in orphan_checks:
@@ -852,12 +989,8 @@ def scan_schema_duplicates(
                 logger.error("Orphan check failed on %r -> %r (%s)", child_tbl, parent_tbl, err_code)
                 errors.append(f"orphan.{child_tbl}.{child_col}: {err_code}")
 
-        dup_by_table = Counter(c.table_name or "unknown" for c in clusters)
-        phone_by_code = Counter(p.issue_code for p in dirty_phones)
-        phone_by_table = Counter(p.table_name or "unknown" for p in dirty_phones)
-        orphan_by_rel = Counter(
-            f"{o.child_table}.{o.child_column} -> {o.parent_table}.{o.parent_column}"
-            for o in orphans
+        dup_by_table, phone_by_code, phone_by_table, orphan_by_rel = _summarize_scan_counts(
+            clusters, dirty_phones, orphans
         )
 
         return DuplicateScanReport(
@@ -868,10 +1001,10 @@ def scan_schema_duplicates(
             dirty_phones=dirty_phones,
             manual_catalog_matches=catalog_matches,
             orphan_references=orphans,
-            duplicate_counts_by_table=dict(sorted(dup_by_table.items())),
-            dirty_phone_counts_by_code=dict(sorted(phone_by_code.items())),
-            dirty_phone_counts_by_table=dict(sorted(phone_by_table.items())),
-            orphan_counts_by_relation=dict(sorted(orphan_by_rel.items())),
+            duplicate_counts_by_table=dup_by_table,
+            dirty_phone_counts_by_code=phone_by_code,
+            dirty_phone_counts_by_table=phone_by_table,
+            orphan_counts_by_relation=orphan_by_rel,
             errors=errors,
         )
 
@@ -896,6 +1029,16 @@ def scan_schema_duplicates(
 
 def render_duplicates_markdown(report: DuplicateScanReport) -> str:
     """Render non-PII Markdown summary report for `DuplicateScanReport`."""
+    dup_by_tbl, phone_by_code, phone_by_tbl, orphan_by_rel = _summarize_scan_counts(
+        report.duplicate_clusters,
+        report.dirty_phones,
+        report.orphan_references,
+    )
+    dup_counts = report.duplicate_counts_by_table or dup_by_tbl
+    phone_code_counts = report.dirty_phone_counts_by_code or phone_by_code
+    phone_tbl_counts = report.dirty_phone_counts_by_table or phone_by_tbl
+    orphan_counts = report.orphan_counts_by_relation or orphan_by_rel
+
     lines: list[str] = [
         f"# Duplicate, Dirty Identifier & Catalog Match Diagnostics (`{report.schema_name}`)",
         "",
@@ -917,38 +1060,40 @@ def render_duplicates_markdown(report: DuplicateScanReport) -> str:
         "",
     ]
 
-    if report.duplicate_counts_by_table:
+    if dup_counts:
         lines.extend(["| Table | Clusters |", "|---|---:|"])
-        for tbl, cnt in report.duplicate_counts_by_table.items():
+        for tbl, cnt in sorted(dup_counts.items()):
             lines.append(f"| `{tbl}` | {cnt:,} |")
     else:
         lines.append("_No duplicate clusters detected._")
 
     lines.extend(["", "## Dirty Phone Summary", ""])
-    if report.dirty_phone_counts_by_code:
+    if phone_code_counts:
         lines.extend(["| Issue Code | Count |", "|---|---:|"])
-        for code, cnt in report.dirty_phone_counts_by_code.items():
+        for code, cnt in sorted(phone_code_counts.items()):
             lines.append(f"| `{code}` | {cnt:,} |")
         lines.extend(["", "| Table | Flagged Phones |", "|---|---:|"])
-        for tbl, cnt in report.dirty_phone_counts_by_table.items():
+        for tbl, cnt in sorted(phone_tbl_counts.items()):
             lines.append(f"| `{tbl}` | {cnt:,} |")
     else:
         lines.append("_No dirty phone identifiers detected._")
 
     lines.extend(["", "## Manual-to-Catalog Candidate Matches", ""])
     if report.manual_catalog_matches:
-        by_src = Counter((m.source_table, m.match_rule) for m in report.manual_catalog_matches)
+        by_src = Counter(
+            (m.source_table, m.match_rule, m.repair_tier)
+            for m in report.manual_catalog_matches
+        )
         lines.extend(["| Source Table | Match Rule | Candidates | Tier |", "|---|---|---:|---|"])
-        for (src_tbl, rule), cnt in sorted(by_src.items()):
-            tier = "Tier 1 Auto" if rule == "exact_normalized_catalog" else "Tier 2 AI-Assist"
+        for (src_tbl, rule, tier), cnt in sorted(by_src.items()):
             lines.append(f"| `{src_tbl}` | `{rule}` | {cnt:,} | `{tier}` |")
     else:
         lines.append("_No manual-to-catalog candidates detected._")
 
     lines.extend(["", "## Cross-Table ID Orphans", ""])
-    if report.orphan_counts_by_relation:
+    if orphan_counts:
         lines.extend(["| Relation | Orphan Count |", "|---|---:|"])
-        for rel, cnt in report.orphan_counts_by_relation.items():
+        for rel, cnt in sorted(orphan_counts.items()):
             lines.append(f"| `{rel}` | {cnt:,} |")
     else:
         lines.append("_0 cross-table orphan IDs detected._")
@@ -977,10 +1122,14 @@ def export_duplicate_artifacts(
         DEFAULT_DUPLICATES_JSON_PATH,
         DEFAULT_DUPLICATES_MD_PATH,
     )
-    resolved = report or scan_schema_duplicates(
-        schema=schema,
-        duplicate_threshold=duplicate_threshold,
-        catalog_match_threshold=catalog_match_threshold,
+    resolved = (
+        report
+        if report is not None
+        else scan_schema_duplicates(
+            schema=schema,
+            duplicate_threshold=duplicate_threshold,
+            catalog_match_threshold=catalog_match_threshold,
+        )
     )
     atomic_write_text(json_target, resolved.model_dump_json(indent=2))
     atomic_write_text(md_target, render_duplicates_markdown(resolved))
@@ -1022,6 +1171,13 @@ def main(argv: list[str] | None = None) -> int:
         f"{len(rep.dirty_phones)} dirty phones, {len(rep.manual_catalog_matches)} catalog matches, "
         f"{len(rep.orphan_references)} orphans -> {j_out}, {m_out}"
     )
+    if rep.errors:
+        print(
+            f"Error: Duplicate scan completed with {len(rep.errors)} partial failure(s): "
+            f"{'; '.join(rep.errors)}",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
