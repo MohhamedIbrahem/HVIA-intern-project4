@@ -6,7 +6,7 @@ Non-mutating read-only diagnostic rule engine scanning PostgreSQL VARCHAR/TEXT
 columns (and standalone Python strings) for:
 - Non-NFC Unicode normalization forms
 - Zero-width and bidirectional directional control characters (`U+200B`..`U+200F`, `U+202A`..`U+202E`, `U+2066`..`U+2069`, `U+FEFF`)
-- Arabic presentation forms (`U+FB50`..`U+FDFF`, `U+FE70`..`U+FEFF`)
+- Arabic presentation forms (`U+FB50`..`U+FDFF`, `U+FE70`..`U+FEFC`)
 - Mojibake, replacement characters (`U+FFFD`), and stray control characters
 - Alef variants (`أ`, `إ`, `آ`, `ٱ`), Ya/Alef-Maksura & Persian variants (`ى`, `ی`, `ک`),
   and word-final Ta-Marbuta/Ha confusion (`ة` vs non-stopword final `ه`)
@@ -23,19 +23,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import re
+import sys
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from config.logging_config import (
-    SensitiveDataFilter,
     get_logger,
     log_execution,
     setup_logging,
@@ -171,7 +173,7 @@ _NUMBER_WORD_ALT = "|".join(sorted(_ARABIC_NUMBER_WORDS, key=len, reverse=True))
 
 _RE_ARABIC_SCRIPT = re.compile(r"[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]")
 _RE_ZERO_WIDTH_BIDI = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
-_RE_PRESENTATION_FORM = re.compile(r"[\ufb50-\ufdff\ufe70-\ufeff]")
+_RE_PRESENTATION_FORM = re.compile(r"[\ufb50-\ufdff\ufe70-\ufefc]")
 _RE_MOJIBAKE = re.compile(
     r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|[\u00c2\u00c3\u00d8\u00d9][\u0080-\u00bf]"
 )
@@ -326,6 +328,14 @@ def _whitespace_codepoints(text_val: str) -> list[str]:
     return _hex_codepoints(found) if found else ["U+0020"]
 
 
+def _find_spelled_numerals(text_val: str) -> list[str]:
+    """Strip Arabic diacritics/tatweel and match spelled-out Arabic number words."""
+    if not _RE_ARABIC_SCRIPT.search(text_val):
+        return []
+    cleaned = _RE_TATWEEL.sub("", _RE_HARAKAT.sub("", unicodedata.normalize("NFC", text_val)))
+    return _RE_SPELLED_NUMERAL.findall(cleaned)
+
+
 def _detect_numeral_styles(text_val: str) -> set[str]:
     """Classify which numeral representations appear in `text_val`."""
     styles: set[str] = set()
@@ -333,7 +343,7 @@ def _detect_numeral_styles(text_val: str) -> set[str]:
         styles.add("western_ascii")
     if _RE_EASTERN_DIGITS.search(text_val):
         styles.add("eastern_arabic")
-    if _RE_ARABIC_SCRIPT.search(text_val) and _RE_SPELLED_NUMERAL.search(text_val):
+    if _find_spelled_numerals(text_val):
         styles.add("spelled_arabic")
     return styles
 
@@ -514,7 +524,7 @@ def analyze_arabic_text(
 
     e_digits = _RE_EASTERN_DIGITS.findall(value)
     w_digits = _RE_WESTERN_DIGITS.findall(value)
-    spelled_nums = _RE_SPELLED_NUMERAL.findall(nfc_value)
+    spelled_nums = _find_spelled_numerals(nfc_value)
 
     if e_digits:
         _emit(
@@ -567,16 +577,18 @@ def detect_numeral_inconsistencies(
         key = normalize_arabic_for_matching(raw_val, fold_numerals=True)
         if not key:
             continue
-        entry = buckets.setdefault(key, {"styles": set(), "record_ids": []})
+        entry = buckets.setdefault(key, {"styles": set(), "record_ids": [], "seen_ids": set()})
         entry["styles"].update(styles)
-        entry["record_ids"].append(rec_id)
+        if rec_id not in entry["seen_ids"]:
+            entry["seen_ids"].add(rec_id)
+            entry["record_ids"].append(rec_id)
 
     groups: list[NumeralInconsistencyGroup] = []
     for key, info in buckets.items():
-        if len(info["styles"]) < 2:
+        rec_ids = info["record_ids"]
+        if len(info["styles"]) < 2 or len(rec_ids) < 2:
             continue
         sorted_styles = sorted(info["styles"])
-        rec_ids = info["record_ids"]
         key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
         groups.append(
             NumeralInconsistencyGroup(
@@ -598,14 +610,60 @@ def detect_numeral_inconsistencies(
 # ---------------------------------------------------------------------------
 # Schema-Wide Scanner & Non-PII Reports
 # ---------------------------------------------------------------------------
+_SENSITIVE_PK_TOKENS = ("phone", "mobile", "email", "gmail", "password", "secret", "token")
+
+
+def _is_sensitive_pk_column(col_name: str) -> bool:
+    """Return True when a primary key column name could carry sensitive PII/secrets."""
+    lower = col_name.lower()
+    return lower in _DEFAULT_EXCLUDED_COLUMNS or any(tok in lower for tok in _SENSITIVE_PK_TOKENS)
+
+
+def _redact_pk_value(col: str, val: Any) -> str:
+    """Return a deterministic opaque identifier for a sensitive PK component."""
+    digest = hashlib.sha256(f"{col}:{val}".encode()).hexdigest()[:12]
+    return f"redacted:{digest}"
+
+
+def _format_safe_record_id(row: Mapping[str, Any], pk_cols: list[str], row_idx: int) -> int | str:
+    """Extract row identifier while hashing sensitive PK columns/components."""
+    if not pk_cols:
+        return row_idx
+
+    if len(pk_cols) == 1:
+        col = pk_cols[0]
+        raw_pk = row[col]
+        if _is_sensitive_pk_column(col) and raw_pk is not None:
+            return _redact_pk_value(col, raw_pk)
+        return raw_pk
+
+    parts: list[str] = []
+    for col in pk_cols:
+        raw_val = row[col]
+        if _is_sensitive_pk_column(col) and raw_val is not None:
+            parts.append(_redact_pk_value(col, raw_val))
+        else:
+            parts.append(str(raw_val))
+    return ":".join(parts)
+
+
+def _classify_scan_error(exc: Exception) -> str:
+    """Map an exception onto a fixed allowlisted error code without leaking payload details."""
+    if isinstance(exc, SQLAlchemyError):
+        return "SQL_QUERY_FAILED"
+    if isinstance(exc, ValueError):
+        return "INVALID_IDENTIFIER"
+    return "SCAN_FAILED"
+
+
 def _scan_table_columns_sync(
-    session: Session,
+    executable: Connection | Session,
     schema: str,
     table_name: str,
     pk_cols: list[str],
     text_cols: list[str],
-) -> list[ColumnArabicScanResult]:
-    """Scan selected text columns of one populated table inside `session`."""
+) -> tuple[list[ColumnArabicScanResult], int]:
+    """Scan selected text columns of one populated table and return `(results, rows_fetched)`."""
     select_cols = [_quote_ident(col) for col in pk_cols]
     select_cols.extend(_quote_ident(col) for col in text_cols)
 
@@ -618,7 +676,7 @@ def _scan_table_columns_sync(
     )
     sql = f"SELECT {', '.join(select_cols)} FROM {q_schema}.{q_table}{order_clause}"
 
-    rows = session.execute(text(sql)).mappings().all()
+    rows = executable.execute(text(sql)).mappings().all()
     results: list[ColumnArabicScanResult] = []
 
     for col_name in text_cols:
@@ -629,12 +687,7 @@ def _scan_table_columns_sync(
         issue_counter: Counter[str] = Counter()
 
         for row_idx, row in enumerate(rows, start=1):
-            if len(pk_cols) == 1:
-                rec_id: int | str = row[pk_cols[0]]
-            elif pk_cols:
-                rec_id = ":".join(str(row[c]) for c in pk_cols)
-            else:
-                rec_id = row_idx
+            rec_id = _format_safe_record_id(row, pk_cols, row_idx)
             val = row[col_name]
             numeral_records.append((rec_id, val))
             row_issues = analyze_arabic_text(
@@ -670,7 +723,7 @@ def _scan_table_columns_sync(
             )
         )
 
-    return results
+    return results, len(rows)
 
 
 @log_execution("data_quality.rules.arabic_text")
@@ -686,8 +739,9 @@ def scan_schema_arabic_text(
     Scan all relevant VARCHAR/TEXT columns across `schema` for Arabic & encoding issues.
 
     Uses read-only `get_app_session()` by default when `session` is omitted, skips
-    empty tables cleanly, isolates per-table failures in savepoints when using an
-    external session, and returns strictly non-PII diagnostic summaries.
+    empty tables cleanly, isolates per-table queries via connection-level savepoints
+    without flushing pending ORM changes on `Session` callers, and returns strictly
+    non-PII diagnostic summaries.
     """
     try:
         validate_schema_name(schema)
@@ -695,7 +749,13 @@ def scan_schema_arabic_text(
         logger.warning("Invalid schema requested for Arabic scan (%s) — returning empty report", exc)
         return ArabicScanReport(schema_name=schema)
 
-    def _run(active_session: Session) -> ArabicScanReport:
+    def _run(active_session: Any) -> ArabicScanReport:
+        if isinstance(active_session, Session):
+            with active_session.no_autoflush:
+                return _run_with_no_flush(active_session)
+        return _run_with_no_flush(active_session)
+
+    def _run_with_no_flush(active_session: Any) -> ArabicScanReport:
         meta = schema_metadata or inspect_schema(session=active_session, schema=schema)
         if meta.table_count == 0:
             return ArabicScanReport(schema_name=schema)
@@ -709,6 +769,8 @@ def scan_schema_arabic_text(
         total_rows_scanned = 0
         overall_codes: Counter[str] = Counter()
         by_table: defaultdict[str, int] = defaultdict(int)
+        is_orm_session = isinstance(active_session, Session)
+        conn = active_session.connection() if is_orm_session else None
 
         for tbl_name, tbl in sorted(meta.tables.items()):
             if target_filter is not None and tbl_name not in target_filter:
@@ -726,22 +788,32 @@ def scan_schema_arabic_text(
                 continue
 
             try:
-                with active_session.begin_nested():
-                    tbl_cols_res = _scan_table_columns_sync(
-                        active_session,
-                        schema,
-                        tbl_name,
-                        tbl.primary_key,
-                        text_cols,
-                    )
-            except Exception as exc:
-                safe_msg = SensitiveDataFilter._sanitize(f"{type(exc).__name__}: {exc}")
-                logger.exception("Arabic text scan failed on '%s.%s' — skipping", schema, tbl_name)
-                errors.append(f"{tbl_name}: {safe_msg}")
+                if conn is not None:
+                    with conn.begin_nested():
+                        tbl_cols_res, rows_fetched = _scan_table_columns_sync(
+                            conn,
+                            schema,
+                            tbl_name,
+                            tbl.primary_key,
+                            text_cols,
+                        )
+                else:
+                    with active_session.begin_nested():
+                        tbl_cols_res, rows_fetched = _scan_table_columns_sync(
+                            active_session,
+                            schema,
+                            tbl_name,
+                            tbl.primary_key,
+                            text_cols,
+                        )
+            except Exception as exc:  # noqa: BLE001
+                error_code = _classify_scan_error(exc)
+                logger.error("Arabic text scan failed on table %r (%s)", tbl_name, error_code)
+                errors.append(f"{tbl_name}: {error_code}")
                 continue
 
             tables_scanned += 1
-            total_rows_scanned += tbl.row_count
+            total_rows_scanned += rows_fetched
             for cr in tbl_cols_res:
                 col_results.append(cr)
                 for code, cnt in cr.issue_counts.items():
@@ -841,9 +913,12 @@ def export_arabic_diagnostics_artifacts(
     markdown_path: Path | None = None,
 ) -> tuple[ArabicScanReport, Path, Path]:
     """Run Arabic diagnostics (if `report` not supplied) and write non-PII JSON + Markdown reports."""
+    json_target = (json_path or DEFAULT_ARABIC_JSON_PATH).resolve()
+    md_target = (markdown_path or DEFAULT_ARABIC_MD_PATH).resolve()
+    if json_target == md_target:
+        raise ValueError(f"json_path and markdown_path must be distinct files: {json_target}")
+
     resolved = report or scan_schema_arabic_text(schema=schema)
-    json_target = json_path or DEFAULT_ARABIC_JSON_PATH
-    md_target = markdown_path or DEFAULT_ARABIC_MD_PATH
     atomic_write_text(json_target, resolved.model_dump_json(indent=2))
     atomic_write_text(md_target, render_arabic_diagnostics_markdown(resolved))
     logger.info("Wrote Arabic diagnostics -> %s, %s", json_target, md_target)
@@ -858,15 +933,32 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint validating schema & output paths before scanning and exporting."""
     setup_logging()
-    args = _parse_args()
-    rep, j_out, m_out = export_arabic_diagnostics_artifacts(
-        schema=args.schema,
-        json_path=args.json_out,
-        markdown_path=args.md_out,
-    )
+    args = _parse_args(argv)
+    try:
+        validate_schema_name(args.schema)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        rep, j_out, m_out = export_arabic_diagnostics_artifacts(
+            schema=args.schema,
+            json_path=args.json_out,
+            markdown_path=args.md_out,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
     print(
         f"Arabic scan '{rep.schema_name}': {rep.tables_scanned} tables, "
         f"{rep.columns_scanned} columns, {rep.total_issues} issues -> {j_out}, {m_out}"
     )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

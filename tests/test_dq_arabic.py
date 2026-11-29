@@ -26,13 +26,17 @@ from sqlalchemy import text
 import data_quality.rules as rules_pkg
 from data_quality.rules.arabic_text import (
     ArabicScanReport,
+    _format_safe_record_id,
     analyze_arabic_text,
     detect_numeral_inconsistencies,
+    export_arabic_diagnostics_artifacts,
+    main,
     normalize_arabic_for_matching,
     render_arabic_diagnostics_markdown,
     scan_schema_arabic_text,
 )
 from db.inspector import ColumnMetadata, SchemaMetadata, TableMetadata
+from db.models import Branch
 
 
 def _txt_col(name: str, *, pos: int = 1, data_type: str = "character varying") -> ColumnMetadata:
@@ -124,17 +128,34 @@ class TestArabicTextUnit:
         assert {"EASTERN_ARABIC_NUMERAL", "MIXED_NUMERAL_SCRIPTS"}.issubset(mixed)
         assert "ARABIC_SPELLED_NUMERAL" in spelled
 
+        # BOM U+FEFF must only be ZERO_WIDTH_OR_BIDI, never ARABIC_PRESENTATION_FORM
+        bom_codes = {i.issue_code for i in analyze_arabic_text("bom\ufeffcheck")}
+        assert bom_codes == {"ZERO_WIDTH_OR_BIDI"}
+
+        # Vocalized spelled number words (e.g. سِتّ) are recognized cleanly
+        voc_spelled = {i.issue_code for i in analyze_arabic_text("علبة سِتّ قطع")}
+        assert "ARABIC_SPELLED_NUMERAL" in voc_spelled
+        assert "INCONSISTENT_DIACRITICS" in voc_spelled
+        assert (
+            normalize_arabic_for_matching("علبة سِتّ قطع")
+            == normalize_arabic_for_matching("علبة 6 قطع")
+            == "علبه 6 قطع"
+        )
+
+        # Single mixed row does NOT form a cross-row group
+        assert detect_numeral_inconsistencies([(1, "عرض ٦ / 6")]) == []
+
         # Canonical normalization unifies ٦, 6, ست and Arabic variants consistently
         k1 = normalize_arabic_for_matching("عبوة شاي ٦ قطع")
         k2 = normalize_arabic_for_matching("عبوه شاى 6 قطع")
         k3 = normalize_arabic_for_matching("عبوة  شاي ست قطع")
         assert k1 == k2 == k3 == "عبوه شاي 6 قطع"
 
-        # Cross-row inconsistency grouping
+        # Cross-row inconsistency grouping (including vocalized spelled form)
         records = [
             (101, "عبوة شاي ٦ قطع"),
             (102, "عبوة شاي 6 قطع"),
-            (103, "عبوة شاي ست قطع"),
+            (103, "عبوة شاي سِتّ قطع"),
             (104, "قهوة سادة 250 جم"),
         ]
         groups = detect_numeral_inconsistencies(
@@ -209,13 +230,14 @@ class TestArabicTextUnit:
                 ),
                 "good_tbl": TableMetadata(
                     name="good_tbl",
-                    row_count=2,
-                    column_count=3,
+                    row_count=999,  # stale cached metadata; actual fetched count (2) must win
+                    column_count=4,
                     is_empty=False,
                     columns=[
                         _int_col("id", pos=1),
                         _txt_col("name", pos=2),
-                        _txt_col("email", pos=3),  # excluded PII/contact field by default
+                        _txt_col("notes", pos=3),
+                        _txt_col("email", pos=4),  # excluded PII/contact field by default
                     ],
                     primary_key=["id"],
                 ),
@@ -230,8 +252,8 @@ class TestArabicTextUnit:
                 raise RuntimeError("broken postgresql://u:sup3rS3cret@localhost/db 01099887766")
             res = MagicMock()
             res.mappings.return_value.all.return_value = [
-                {"id": 10, "name": "أحمد علي\u200b"},
-                {"id": 20, "name": "شاي اخضر ممتاز"},
+                {"id": 10, "name": "أحمد علي\u200b", "notes": "نظيف"},
+                {"id": 20, "name": "شاي اخضر ممتاز", "notes": "سليم"},
             ]
             return res
 
@@ -245,13 +267,14 @@ class TestArabicTextUnit:
             )
 
         assert report.tables_scanned == 1
-        assert report.columns_scanned == 1  # `email` excluded, `empty_tbl` skipped
-        assert len(report.errors) == 1
-        assert "broken_tbl" in report.errors[0]
-        assert "sup3rS3cret" not in report.errors[0]
-        assert "01099887766" not in report.errors[0]
+        assert report.columns_scanned == 2  # `name` + `notes`; `email` excluded, `empty_tbl` skipped
+        assert report.total_rows_scanned == 2  # fetched rows counted once per table (not stale 999 or 2*2)
+        assert report.errors == ["broken_tbl: SCAN_FAILED"]
+        assert "sup3rS3cret" not in caplog.text
+        assert "01099887766" not in caplog.text
+        assert "RuntimeError" not in caplog.text
 
-        good_col = report.columns[0]
+        good_col = next(c for c in report.columns if c.column_name == "name")
         assert good_col.affected_rows == 1
         assert all(i.record_id == 10 for i in good_col.issues)
         assert {"ALEF_VARIANT", "ZERO_WIDTH_OR_BIDI"}.issubset(good_col.issue_counts)
@@ -259,6 +282,45 @@ class TestArabicTextUnit:
         md = render_arabic_diagnostics_markdown(report)
         assert "أحمد" not in md
         assert isinstance(ArabicScanReport.model_validate_json(report.model_dump_json()), ArabicScanReport)
+
+    def test_sensitive_pk_redaction_and_export_and_cli_validation(self, tmp_path: Path, capsys):
+        # Single sensitive PK is hashed; non-sensitive PK is preserved
+        assert _format_safe_record_id({"id": 42}, ["id"], 1) == 42
+        phone_id = _format_safe_record_id({"phone": "01012345678"}, ["phone"], 1)
+        assert isinstance(phone_id, str)
+        assert phone_id.startswith("redacted:")
+        assert "01012345678" not in phone_id
+
+        # Composite PK redacts sensitive components only
+        comp_id = _format_safe_record_id(
+            {"email": "a@example.com", "branch_id": 7},
+            ["email", "branch_id"],
+            1,
+        )
+        assert isinstance(comp_id, str)
+        assert "a@example.com" not in comp_id
+        assert comp_id.endswith(":7")
+
+        # Export rejects identical resolved destinations before writing either file
+        same_path = tmp_path / "shared_report.txt"
+        with pytest.raises(ValueError, match="distinct"):
+            export_arabic_diagnostics_artifacts(
+                report=ArabicScanReport(schema_name="raw"),
+                json_path=same_path,
+                markdown_path=same_path,
+            )
+        assert not same_path.exists()
+
+        # CLI rejects unsupported schemas cleanly with exit code 2 and zero output files
+        j_out = tmp_path / "bad.json"
+        m_out = tmp_path / "bad.md"
+        exit_code = main(
+            ["--schema", "bad_schema", "--json-out", str(j_out), "--md-out", str(m_out)]
+        )
+        assert exit_code == 2
+        assert not j_out.exists()
+        assert not m_out.exists()
+        assert "Unsupported schema" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +423,69 @@ class TestArabicTextIntegration:
         assert notes_res.affected_rows == 1
         assert notes_res.issues[0].record_id == 3
         assert notes_res.issues[0].issue_code == "REDUNDANT_WHITESPACE"
+
+    def test_postgres_missing_table_recovery_preserves_caller_tx_and_unflushed_orm(
+        self, db_session
+    ):
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS staging"))
+        db_session.execute(
+            text("CREATE TABLE staging._probe_recover (id integer PRIMARY KEY, name varchar(100))")
+        )
+        db_session.execute(
+            text("INSERT INTO staging._probe_recover (id, name) VALUES (1, 'أحمد')")
+        )
+
+        # Pending invalid ORM object in caller's session must NOT be flushed by read-only scan
+        unflushed = Branch()
+        db_session.add(unflushed)
+        try:
+            meta = SchemaMetadata(
+                schema_name="staging",
+                table_count=2,
+                populated_table_count=2,
+                empty_table_count=0,
+                total_rows=2,
+                tables={
+                    "aaa_missing_tbl": TableMetadata(
+                        name="aaa_missing_tbl",
+                        row_count=1,
+                        column_count=2,
+                        is_empty=False,
+                        columns=[_int_col("id", pos=1), _txt_col("name", pos=2)],
+                        primary_key=["id"],
+                    ),
+                    "_probe_recover": TableMetadata(
+                        name="_probe_recover",
+                        row_count=1,
+                        column_count=2,
+                        is_empty=False,
+                        columns=[_int_col("id", pos=1), _txt_col("name", pos=2)],
+                        primary_key=["id"],
+                    ),
+                },
+            )
+
+            rep = scan_schema_arabic_text(
+                session=db_session,
+                schema="staging",
+                schema_metadata=meta,
+            )
+
+            assert rep.errors == ["aaa_missing_tbl: SQL_QUERY_FAILED"]
+            assert rep.tables_scanned == 1
+            assert rep.total_rows_scanned == 1
+            assert len(rep.columns) == 1
+            assert rep.columns[0].table_name == "_probe_recover"
+            assert rep.columns[0].issue_counts == {"ALEF_VARIANT": 1}
+
+            # Verify caller's prior SQL remains visible and invalid ORM object remained unflushed
+            with db_session.no_autoflush:
+                cnt = db_session.execute(text("SELECT COUNT(*) FROM staging._probe_recover")).scalar()
+            assert cnt == 1
+            assert len(db_session.new) == 1
+        finally:
+            if unflushed in db_session:
+                db_session.expunge(unflushed)
 
     def test_cli_module_emits_no_runtime_warning(self, tmp_path: Path):
         json_out = tmp_path / "arabic.json"

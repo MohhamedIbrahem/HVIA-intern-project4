@@ -166,7 +166,7 @@ pytest tests/ -v -m "not integration"
 pytest --cov=. --cov-report=term-missing
 ```
 
-Current suite: **209 tests** (118 unit, 91 integration), covering config/PII security, app-role privileges, public/raw definition and sequence parity, isolated schema sessions, loop-safe async lifecycle, ORM reflection parity, catalog schema inspection, concurrent SQL data profiling, and Arabic text/encoding/numeral diagnostics.
+Current suite: **211 tests** (119 unit, 92 integration), covering config/PII security, app-role privileges, public/raw definition and sequence parity, isolated schema sessions, loop-safe async lifecycle, ORM reflection parity, catalog schema inspection, concurrent SQL data profiling, and Arabic text/encoding/numeral diagnostics.
 
 ---
 
@@ -180,7 +180,7 @@ Current suite: **209 tests** (118 unit, 91 integration), covering config/PII sec
   - P1-T05 Database Connection Pool & Async Engine — ✅ Done (`e290431` + `9fba125`; admin and app-role engines, loop-safe async pools)
   - P1-T06 42-Table ORM Models & Query Helpers (`db/models.py`, `db/queries.py`) — ✅ Done (`99bc738` + `b4c1063`)
   - P1-T07 Test Infrastructure, Synthetic Factories & Mock Ollama (`tests/conftest.py`, `tests/fixtures/`) — ✅ Done (`b2bf2ba` + `9fba125` + `b4c1063`)
-- **Phase 2 (Data Profiling & Quality Diagnosis):** `IN_PROGRESS` (3/6 tasks — 209/209 tests passing, `ruff` clean)
+- **Phase 2 (Data Profiling & Quality Diagnosis):** `IN_PROGRESS` (3/6 tasks — 211/211 tests passing, `ruff` clean)
   - P2-T01 Schema, Constraint & Relationship Inspector (`db/inspector.py`, `docs/schema_documentation.md`) — ✅ Done (merged to `main` in PR #4 `ae7366f`)
   - P2-T02 Concurrent Automated Data Profiler (`data_quality/profiler.py`, `reports/data_profile.{json,md}`) — ✅ Done (merged to `main` in PR #5 `34480bd`)
   - P2-T03 Arabic Text & Encoding Diagnostics (`data_quality/rules/arabic_text.py`, `reports/dq_arabic_text.{json,md}`) — ✅ Done (`feature/p2-t03-arabic-diagnostics`)
