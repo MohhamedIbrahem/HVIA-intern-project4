@@ -13,6 +13,7 @@ live PostgreSQL `raw` scanning, savepoint DDL probing, and strict `-W error::Run
 
 from __future__ import annotations
 
+import json
 import logging
 import subprocess
 import sys
@@ -291,7 +292,7 @@ class TestArabicTextUnit:
         assert phone_id.startswith("redacted:")
         assert "01012345678" not in phone_id
 
-        # Composite PK redacts sensitive components only
+        # Composite PK redacts sensitive components and encodes structurally without delimiter collisions
         comp_id = _format_safe_record_id(
             {"email": "a@example.com", "branch_id": 7},
             ["email", "branch_id"],
@@ -299,7 +300,13 @@ class TestArabicTextUnit:
         )
         assert isinstance(comp_id, str)
         assert "a@example.com" not in comp_id
-        assert comp_id.endswith(":7")
+        decoded = json.loads(comp_id)
+        assert len(decoded) == 2
+        assert decoded[0].startswith("redacted:")
+        assert decoded[1] == 7
+        assert _format_safe_record_id({"k1": "a:b", "k2": "c"}, ["k1", "k2"], 1) != _format_safe_record_id(
+            {"k1": "a", "k2": "b:c"}, ["k1", "k2"], 2
+        )
 
         # Export rejects identical resolved destinations before writing either file
         same_path = tmp_path / "shared_report.txt"
