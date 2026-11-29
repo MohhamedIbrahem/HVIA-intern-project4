@@ -39,6 +39,7 @@ from data_quality.rules._audit_common import (
     quote_ident,
     redact_pk_value,
     resolve_distinct_export_paths,
+    resolve_row_key_columns,
     sort_key_mixed_id,
     validate_positive_param,
 )
@@ -124,7 +125,7 @@ class NumericOutlierMetricSummary(BaseModel):
     total_flagged_count: int
     zero_iqr_constant: bool
     zero_std_constant: bool
-    iqr_status: Literal["evaluated", "skipped_zero_iqr", "insufficient_rows"]
+    iqr_status: Literal["evaluated", "skipped_zero_iqr", "skipped_overflow", "insufficient_rows"]
     zscore_status: Literal["evaluated", "skipped_zero_std", "insufficient_rows"]
     diagnostic_summary: str
 
@@ -192,9 +193,10 @@ def _extract_numeric_pairs(
         if value_column not in cols or getattr(records, "empty", False):
             return []
         has_id = id_column in cols
+        val_list = records[value_column].tolist()
+        id_list = records[id_column].tolist() if has_id else list(range(1, len(val_list) + 1))
         pairs: list[tuple[int | str, float]] = []
-        for idx, (_, row) in enumerate(records.iterrows(), start=1):
-            raw_v = row[value_column]
+        for rid_raw, raw_v in zip(id_list, val_list, strict=True):
             if isinstance(raw_v, bool) or raw_v is None:
                 continue
             try:
@@ -203,7 +205,6 @@ def _extract_numeric_pairs(
                 continue
             if not math.isfinite(f):
                 continue
-            rid_raw = row[id_column] if has_id else idx
             rid = rid_raw.item() if hasattr(rid_raw, "item") else rid_raw
             if not isinstance(rid, int) or isinstance(rid, bool):
                 rid = str(rid)
@@ -297,6 +298,8 @@ def detect_numeric_outliers(
 
     lower_fence = q1 - mult * iqr
     upper_fence = q3 + mult * iqr
+    fences_finite = math.isfinite(lower_fence) and math.isfinite(upper_fence)
+    iqr_enabled = (not zero_iqr) and fences_finite
 
     findings: list[OutlierRecordFinding] = []
     iqr_cnt = 0
@@ -304,7 +307,7 @@ def detect_numeric_outliers(
     both_cnt = 0
 
     for rid, val in pairs:
-        iqr_flag = (not zero_iqr) and (val < lower_fence or val > upper_fence)
+        iqr_flag = iqr_enabled and (val < lower_fence or val > upper_fence)
         z_val = ((val - mean) / std) if not zero_std else None
         z_flag = z_val is not None and abs(z_val) > z_lim
 
@@ -328,6 +331,7 @@ def detect_numeric_outliers(
 
         tier: RepairTier = "Tier 3 Human" if (iqr_flag and z_flag) else "Tier 2 AI-Assist"
         z_txt = f"{z_val:+.2f}" if z_val is not None else "n/a"
+        fence_txt = f"[{lower_fence:,.2f}, {upper_fence:,.2f}]" if fences_finite else "overflow"
         findings.append(
             OutlierRecordFinding(
                 table_name=table_name,
@@ -342,7 +346,7 @@ def detect_numeric_outliers(
                 repair_tier=tier,
                 diagnostic_summary=(
                     f"{tbl_label}#{rid}.{column_name}={val:,.2f} ({direction}, z={z_txt}, "
-                    f"iqr_fence=[{lower_fence:,.2f}, {upper_fence:,.2f}])"
+                    f"iqr_fence={fence_txt})"
                 ),
             )
         )
@@ -350,6 +354,14 @@ def detect_numeric_outliers(
     findings.sort(
         key=lambda f: (-abs(f.z_score or 0.0), -abs(f.metric_value), sort_key_mixed_id(f.record_id))
     )
+
+    iqr_status: Literal["evaluated", "skipped_zero_iqr", "skipped_overflow", "insufficient_rows"]
+    if zero_iqr:
+        iqr_status = "skipped_zero_iqr"
+    elif not fences_finite:
+        iqr_status = "skipped_overflow"
+    else:
+        iqr_status = "evaluated"
 
     summary = NumericOutlierMetricSummary(
         table_name=tbl_label,
@@ -360,15 +372,15 @@ def detect_numeric_outliers(
         iqr=round(iqr, 4),
         mean=round(mean, 4),
         std=round(std, 4),
-        lower_iqr_fence=round(lower_fence, 4),
-        upper_iqr_fence=round(upper_fence, 4),
+        lower_iqr_fence=round(lower_fence, 4) if math.isfinite(lower_fence) else 0.0,
+        upper_iqr_fence=round(upper_fence, 4) if math.isfinite(upper_fence) else 0.0,
         iqr_outlier_count=iqr_cnt,
         zscore_outlier_count=z_cnt,
         both_method_count=both_cnt,
         total_flagged_count=len(findings),
         zero_iqr_constant=zero_iqr,
         zero_std_constant=zero_std,
-        iqr_status="skipped_zero_iqr" if zero_iqr else "evaluated",
+        iqr_status=iqr_status,
         zscore_status="skipped_zero_std" if zero_std else "evaluated",
         diagnostic_summary=(
             f"{tbl_label}.{column_name}: n={n}, Q1={q1:,.2f}, Q3={q3:,.2f}, IQR={iqr:,.2f}, "
@@ -435,13 +447,15 @@ def scan_schema_outliers(
             if not all(rc in col_names for rc in spec.required_columns):
                 continue
 
-            pk_cols = t_meta.primary_key or ["id"]
+            pk_cols = resolve_row_key_columns(t_meta)
             pk_select = ", ".join(quote_ident(c) for c in pk_cols)
+            select_prefix = f"{pk_select}, " if pk_select else ""
+            order_clause = f" ORDER BY {pk_select}" if pk_select else ""
             metric_expr = spec.sql_expression or quote_ident(spec.column_name)
             sql = (
-                f"SELECT {pk_select}, ({metric_expr})::double precision AS metric_val "
-                f"FROM {quote_ident(schema)}.{quote_ident(spec.table_name)} "
-                f"ORDER BY {pk_select}"
+                f"SELECT {select_prefix}({metric_expr})::double precision AS metric_val "
+                f"FROM {quote_ident(schema)}.{quote_ident(spec.table_name)}"
+                f"{order_clause}"
             )
             try:
                 rows = execute_in_savepoint(
@@ -507,7 +521,7 @@ def render_outliers_markdown(report: OutlierScanReport) -> str:
         "|---|---|",
         f"| Schema | `{report.schema_name}` |",
         f"| IQR Multiplier | {report.iqr_multiplier:.2f} |",
-        f"| Z-Score Threshold | |z| > {report.z_threshold:.2f} |",
+        f"| Z-Score Threshold | abs(z) > {report.z_threshold:.2f} |",
         f"| Metrics Evaluated | {len(report.summaries):,} |",
         f"| Total Outlier Flags | {len(report.findings):,} |",
         "",
@@ -518,7 +532,7 @@ def render_outliers_markdown(report: OutlierScanReport) -> str:
     if report.summaries:
         lines.extend(
             [
-                "| Table.Column | Rows | Q1 | Q3 | IQR | Upper Fence | IQR Outliers | |z| > 3 Outliers | Flagged Total |",
+                "| Table.Column | Rows | Q1 | Q3 | IQR | Upper Fence | IQR Outliers | abs(z) > 3 Outliers | Flagged Total |",
                 "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )

@@ -41,7 +41,9 @@ from data_quality.rules._audit_common import (
     quote_ident,
     redact_pk_value,
     resolve_distinct_export_paths,
+    resolve_row_key_columns,
     sort_key_mixed_id,
+    sql_blank_text_expr,
     validate_non_negative_param,
 )
 from db.connection import get_app_session
@@ -181,6 +183,7 @@ DEFAULT_VARIANT_TARGETS: tuple[tuple[str, str], ...] = (
     ("products", "inventory_origin"),
     ("users", "role"),
 )
+APPROVED_RAW_VARIANT_COLUMNS: frozenset[tuple[str, str]] = frozenset(DEFAULT_VARIANT_TARGETS)
 
 DEFAULT_FUTURE_TIMESTAMP_COLUMNS: tuple[str, ...] = (
     "created_at",
@@ -208,7 +211,7 @@ class ColumnCompletenessMetric(BaseModel):
     blank_count: int
     missing_pct: float
     condition_rule: str | None = None
-    status: Literal["OK", "VIOLATION"]
+    status: Literal["OK", "VIOLATION", "NOT_EVALUATED"]
     repair_tier: RepairTier | None = None
     diagnostic_summary: str
 
@@ -246,6 +249,7 @@ class CodeVariantGroup(BaseModel):
     variants: dict[str, int]
     variant_count: int
     total_rows: int
+    raw_values_redacted: bool = False
     repair_tier: RepairTier = "Tier 1 Auto"
     diagnostic_summary: str
 
@@ -569,6 +573,7 @@ def classify_column_completeness(
     blank_count: int = 0,
     is_text: bool = False,
     conditional_violation_count: int = 0,
+    conditional_check_failed: bool = False,
 ) -> ColumnCompletenessMetric:
     """
     Classify a column into `mandatory`, `conditional`, or `optional` and report status.
@@ -578,6 +583,23 @@ def classify_column_completeness(
 
     if key in CONDITIONAL_COLUMN_DESCRIPTIONS:
         cond_desc = CONDITIONAL_COLUMN_DESCRIPTIONS[key]
+        if conditional_check_failed:
+            return ColumnCompletenessMetric(
+                table_name=table_name,
+                column_name=column_name,
+                requirement_level="conditional",
+                is_nullable_in_db=is_nullable,
+                row_count=row_count,
+                null_count=null_count,
+                blank_count=blank_count,
+                missing_pct=missing_pct,
+                condition_rule=cond_desc,
+                status="NOT_EVALUATED",
+                repair_tier=None,
+                diagnostic_summary=(
+                    f"{table_name}.{column_name} ({cond_desc}): conditional check failed — not evaluated"
+                ),
+            )
         is_viol = conditional_violation_count > 0
         return ColumnCompletenessMetric(
             table_name=table_name,
@@ -751,6 +773,47 @@ def check_temporal_bounds(
     )
 
 
+def _build_code_variant_groups(
+    table_name: str,
+    column_name: str,
+    raw_counts: Mapping[str, Counter[str]],
+) -> list[CodeVariantGroup]:
+    """Build `CodeVariantGroup` items, redacting raw values outside approved code columns."""
+    allow_raw = (table_name, column_name) in APPROVED_RAW_VARIANT_COLUMNS
+    groups: list[CodeVariantGroup] = []
+    for canon, counts in sorted(raw_counts.items()):
+        if len(counts) <= 1:
+            continue
+        if allow_raw:
+            sv = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+            canon_label = canon
+            summary_tail = f"variants: {list(sv.keys())}"
+        else:
+            redacted_counts: Counter[str] = Counter()
+            for raw_val, cnt in counts.items():
+                redacted_counts[redact_pk_value(column_name, raw_val)] += cnt
+            sv = dict(sorted(redacted_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+            canon_label = redact_pk_value(f"{column_name}:canonical", canon)
+            summary_tail = "variants redacted (non-allowlisted column)"
+        groups.append(
+            CodeVariantGroup(
+                table_name=table_name,
+                column_name=column_name,
+                canonical_group=canon_label,
+                variants=sv,
+                variant_count=len(sv),
+                total_rows=sum(sv.values()),
+                raw_values_redacted=not allow_raw,
+                repair_tier="Tier 1 Auto",
+                diagnostic_summary=(
+                    f"{table_name}.{column_name} canonical code '{canon_label}' has "
+                    f"{len(sv)} {summary_tail}"
+                ),
+            )
+        )
+    return groups
+
+
 def detect_code_variants(
     records: Any,
     *,
@@ -762,37 +825,16 @@ def detect_code_variants(
     """
     rows = _coerce_rows(records)
     raw_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    total_non_null = 0
 
     for row in rows:
         raw_val = row.get(column_name) if column_name in row else row.get("value")
         if not isinstance(raw_val, str) or not raw_val.strip():
             continue
-        total_non_null += 1
         canon = _normalize_code_token(raw_val)
         if canon:
             raw_counts[canon][raw_val] += 1
 
-    groups: list[CodeVariantGroup] = []
-    for canon, counts in sorted(raw_counts.items()):
-        if len(counts) > 1:
-            sorted_variants = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
-            groups.append(
-                CodeVariantGroup(
-                    table_name=table_name,
-                    column_name=column_name,
-                    canonical_group=canon,
-                    variants=sorted_variants,
-                    variant_count=len(sorted_variants),
-                    total_rows=sum(sorted_variants.values()),
-                    repair_tier="Tier 1 Auto",
-                    diagnostic_summary=(
-                        f"{table_name}.{column_name} canonical code '{canon}' has "
-                        f"{len(sorted_variants)} variants: {list(sorted_variants.keys())}"
-                    ),
-                )
-            )
-    return groups
+    return _build_code_variant_groups(table_name, column_name, raw_counts)
 
 
 def check_numeric_range_rules(
@@ -864,24 +906,26 @@ def _query_table_null_blank_counts(
     executable: Any,
     schema: str,
     tbl: TableMetadata,
-) -> dict[str, tuple[int, int]]:
-    """Compute exact NULL and empty-trimmed-string counts for every column in one SQL query."""
-    exprs: list[str] = []
+) -> tuple[int, dict[str, tuple[int, int]]]:
+    """Compute live row_count plus NULL and Python-whitespace-equivalent blank counts in one SQL query."""
+    exprs: list[str] = [f"COUNT(*) AS {quote_ident('__row_count__')}"]
     for i, col in enumerate(tbl.columns):
         qc = quote_ident(col.name)
         exprs.append(f"COUNT(*) FILTER (WHERE {qc} IS NULL) AS {quote_ident(f'n_{i}')}")
         if col.data_type in _TEXT_DATA_TYPES:
             exprs.append(
-                f"COUNT(*) FILTER (WHERE {qc} IS NOT NULL AND BTRIM({qc}) = '') AS {quote_ident(f'b_{i}')}"
+                f"COUNT(*) FILTER (WHERE {qc} IS NOT NULL AND ({sql_blank_text_expr(f'{qc}::text')})) "
+                f"AS {quote_ident(f'b_{i}')}"
             )
     sql = f"SELECT {', '.join(exprs)} FROM {quote_ident(schema)}.{quote_ident(tbl.name)}"
     row = executable.execute(text(sql)).mappings().one()
+    live_row_count = int(row["__row_count__"] or 0)
     out: dict[str, tuple[int, int]] = {}
     for i, col in enumerate(tbl.columns):
         null_cnt = int(row[f"n_{i}"] or 0)
         blank_cnt = int(row.get(f"b_{i}", 0) or 0) if col.data_type in _TEXT_DATA_TYPES else 0
         out[col.name] = (null_cnt, blank_cnt)
-    return out
+    return live_row_count, out
 
 
 def _query_conditional_null_sql(
@@ -893,17 +937,19 @@ def _query_conditional_null_sql(
     """Fetch only conditional-violation PKs cleanly inside PostgreSQL."""
     if not any(c.name == rule.column_name for c in tbl.columns):
         return []
-    pk_cols = tbl.primary_key or ["id"]
-    pk_select = ", ".join(quote_ident(c) for c in pk_cols)
+    pk_cols = resolve_row_key_columns(tbl)
+    select_sql = ", ".join(quote_ident(c) for c in pk_cols) if pk_cols else "1 AS __row_marker__"
+    order_sql = f" ORDER BY {', '.join(quote_ident(c) for c in pk_cols)}" if pk_cols else ""
     col_meta = next(c for c in tbl.columns if c.name == rule.column_name)
+    qc_text = f"{quote_ident(rule.column_name)}::text"
     missing_expr = (
-        f"({quote_ident(rule.column_name)} IS NULL OR BTRIM({quote_ident(rule.column_name)}::text) = '')"
+        f"({quote_ident(rule.column_name)} IS NULL OR ({sql_blank_text_expr(qc_text)}))"
         if (rule.disallow_blank and col_meta.data_type in _TEXT_DATA_TYPES)
         else f"{quote_ident(rule.column_name)} IS NULL"
     )
     sql = (
-        f"SELECT {pk_select} FROM {quote_ident(schema)}.{quote_ident(tbl.name)} "
-        f"WHERE ({rule.sql_condition}) AND {missing_expr} ORDER BY {pk_select}"
+        f"SELECT {select_sql} FROM {quote_ident(schema)}.{quote_ident(tbl.name)} "
+        f"WHERE ({rule.sql_condition}) AND {missing_expr}{order_sql}"
     )
     rows = executable.execute(text(sql)).mappings().all()
     violations: list[ConditionalNullViolation] = []
@@ -947,13 +993,13 @@ def _query_temporal_bounds_sql(
     for tc in present_ts:
         predicates.append(f"{quote_ident(tc)} > :future_cutoff")
 
-    pk_cols = tbl.primary_key or ["id"]
+    pk_cols = resolve_row_key_columns(tbl)
     select_cols = list(dict.fromkeys([*pk_cols, *present_ts]))
     select_sql = ", ".join(quote_ident(c) for c in select_cols)
-    pk_order = ", ".join(quote_ident(c) for c in pk_cols)
+    order_sql = f" ORDER BY {', '.join(quote_ident(c) for c in pk_cols)}" if pk_cols else ""
     sql = (
         f"SELECT {select_sql} FROM {quote_ident(schema)}.{quote_ident(tbl.name)} "
-        f"WHERE {' OR '.join(predicates)} ORDER BY {pk_order}"
+        f"WHERE {' OR '.join(predicates)}{order_sql}"
     )
     cutoff = reference_now + timedelta(seconds=grace_seconds)
     rows = executable.execute(text(sql), {"future_cutoff": cutoff}).mappings().all()
@@ -1005,13 +1051,13 @@ def _query_range_rules_sql(
             qcmp = quote_ident(r.compare_column)
             preds.append(f"({qc} IS NOT NULL AND {qcmp} IS NOT NULL AND {qc} < {qcmp})")
 
-    pk_cols = tbl.primary_key or ["id"]
+    pk_cols = resolve_row_key_columns(tbl)
     select_cols = list(dict.fromkeys([*pk_cols, *cols_needed]))
     select_sql = ", ".join(quote_ident(c) for c in select_cols)
-    pk_order = ", ".join(quote_ident(c) for c in pk_cols)
+    order_sql = f" ORDER BY {', '.join(quote_ident(c) for c in pk_cols)}" if pk_cols else ""
     sql = (
         f"SELECT {select_sql} FROM {quote_ident(schema)}.{quote_ident(tbl.name)} "
-        f"WHERE {' OR '.join(preds)} ORDER BY {pk_order}"
+        f"WHERE {' OR '.join(preds)}{order_sql}"
     )
     rows = executable.execute(text(sql)).mappings().all()
     if not rows:
@@ -1084,6 +1130,7 @@ def scan_schema_completeness(
 
             # 1. Conditional null violations on configured tables
             cond_counts_by_col: Counter[str] = Counter()
+            failed_cond_cols: set[str] = set()
             for rule in DEFAULT_CONDITIONAL_NULL_RULES.get(tbl_name, ()):
                 try:
                     found_cond = execute_in_savepoint(
@@ -1098,10 +1145,11 @@ def scan_schema_completeness(
                         "Conditional null scan failed on %r.%r (%s)", tbl_name, rule.column_name, code
                     )
                     errors.append(f"conditional.{tbl_name}.{rule.column_name}: {code}")
+                    failed_cond_cols.add(rule.column_name)
 
             # 2. Per-column completeness classification (`mandatory` / `conditional` / `optional`)
             try:
-                nb_counts = execute_in_savepoint(
+                live_row_count, nb_counts = execute_in_savepoint(
                     active_session,
                     lambda ex, tm=tbl: _query_table_null_blank_counts(ex, schema, tm),
                 )
@@ -1112,11 +1160,12 @@ def scan_schema_completeness(
                             tbl_name,
                             col.name,
                             is_nullable=col.is_nullable,
-                            row_count=tbl.row_count,
+                            row_count=live_row_count,
                             null_count=n_cnt,
                             blank_count=b_cnt,
                             is_text=col.data_type in _TEXT_DATA_TYPES,
                             conditional_violation_count=cond_counts_by_col.get(col.name, 0),
+                            conditional_check_failed=col.name in failed_cond_cols,
                         )
                     )
             except Exception as exc:  # noqa: BLE001
@@ -1180,23 +1229,7 @@ def scan_schema_completeness(
                         canon = _normalize_code_token(val_txt)
                         if canon:
                             raw_counts[canon][val_txt] += int(r["cnt"])
-                for canon, counts in sorted(raw_counts.items()):
-                    if len(counts) > 1:
-                        sv = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
-                        code_variants.append(
-                            CodeVariantGroup(
-                                table_name=tbl_name,
-                                column_name=col_name,
-                                canonical_group=canon,
-                                variants=sv,
-                                variant_count=len(sv),
-                                total_rows=sum(sv.values()),
-                                diagnostic_summary=(
-                                    f"{tbl_name}.{col_name} canonical code '{canon}' has "
-                                    f"{len(sv)} variants: {list(sv.keys())}"
-                                ),
-                            )
-                        )
+                code_variants.extend(_build_code_variant_groups(tbl_name, col_name, raw_counts))
             except Exception as exc:  # noqa: BLE001
                 code = classify_scan_error(exc)
                 logger.error("Code variant scan failed on %r.%r (%s)", tbl_name, col_name, code)

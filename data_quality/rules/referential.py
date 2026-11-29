@@ -47,6 +47,7 @@ from data_quality.rules._audit_common import (
     redact_pk_value,
     resolve_distinct_export_paths,
     sort_key_mixed_id,
+    sql_blank_text_expr,
     validate_non_negative_param,
 )
 from db.connection import get_app_session
@@ -223,10 +224,11 @@ class ReferentialScanReport(BaseModel):
     schema_name: str
     generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     tolerance: float = DEFAULT_ARITHMETIC_TOLERANCE
-    arithmetic_probe_clean: bool = True
+    arithmetic_probe_clean: bool | None = True
     arithmetic_narrative: str = ""
     invoice_versions_count: int = 0
     orphan_findings: list[ReferentialOrphanFinding] = Field(default_factory=list)
+    skipped_cross_schema_fks: list[str] = Field(default_factory=list)
     arithmetic_discrepancies: list[ArithmeticDiscrepancy] = Field(default_factory=list)
     catalog_price_divergence: CatalogPriceDivergenceSummary | None = None
     cancelled_order_findings: list[CancelledOrderFinding] = Field(default_factory=list)
@@ -445,13 +447,21 @@ def audit_invoice_arithmetic(
         # 6. payment_status consistency
         pay_status = str(inv.get("payment_status") or "").strip().upper()
         if pay_status == "PAID" and (abs(remaining) > tol_dec or abs(total - paid_amount) > tol_dec):
+            if abs(remaining) > tol_dec:
+                exp_val = 0.0
+                act_val = float(round(remaining, 4))
+                var_val = float(round(remaining, 4))
+            else:
+                exp_val = float(round(total, 4))
+                act_val = float(round(paid_amount, 4))
+                var_val = float(round(paid_amount - total, 4))
             discrepancies.append(
                 ArithmeticDiscrepancy(
                     invoice_id=inv_id,
                     check_code="PAYMENT_STATUS_INCONSISTENT",
-                    expected_value=float(round(total, 4)),
-                    actual_value=float(round(paid_amount, 4)),
-                    variance=float(round(paid_amount - total, 4)),
+                    expected_value=exp_val,
+                    actual_value=act_val,
+                    variance=var_val,
                     severity="MEDIUM",
                     diagnostic_summary=(
                         f"invoices#{inv_id} marked PAID with unpaid balance remaining={remaining:.2f}"
@@ -473,13 +483,21 @@ def audit_invoice_arithmetic(
                 )
             )
         elif pay_status == "PARTIAL" and (paid_amount <= tol_dec or remaining <= tol_dec):
+            if paid_amount <= tol_dec:
+                exp_val = float(round(total, 4))
+                act_val = float(round(paid_amount, 4))
+                var_val = float(round(paid_amount, 4))
+            else:
+                exp_val = float(round(total - paid_amount, 4))
+                act_val = float(round(remaining, 4))
+                var_val = float(round(remaining, 4))
             discrepancies.append(
                 ArithmeticDiscrepancy(
                     invoice_id=inv_id,
                     check_code="PAYMENT_STATUS_INCONSISTENT",
-                    expected_value=float(round(total, 4)),
-                    actual_value=float(round(paid_amount, 4)),
-                    variance=float(round(remaining, 4)),
+                    expected_value=exp_val,
+                    actual_value=act_val,
+                    variance=var_val,
                     severity="MEDIUM",
                     diagnostic_summary=(
                         f"invoices#{inv_id} marked PARTIAL with paid={paid_amount:.2f}, remaining={remaining:.2f}"
@@ -552,7 +570,9 @@ def audit_cancelled_invoices(
                         ),
                     )
                 )
-        elif cancelled_at is not None or cancelled_by_id is not None:
+        elif cancelled_at is not None or cancelled_by_id is not None or (
+            cancel_reason is not None and (not isinstance(cancel_reason, str) or bool(cancel_reason.strip()))
+        ):
             findings.append(
                 CancelledOrderFinding(
                     invoice_id=inv_id,
@@ -575,6 +595,7 @@ def _scan_fk_orphans_for_table(
     schema: str,
     tbl: TableMetadata,
     meta: SchemaMetadata,
+    skipped_cross_schema: list[str] | None = None,
 ) -> list[ReferentialOrphanFinding]:
     """Scan every declared FK on `tbl` for rows whose non-null parent reference is missing."""
     findings: list[ReferentialOrphanFinding] = []
@@ -585,6 +606,10 @@ def _scan_fk_orphans_for_table(
 
     for fk in tbl.foreign_keys:
         if fk.referred_schema and fk.referred_schema != schema:
+            fk_desc = f"{tbl.name}({', '.join(fk.columns)}) -> {fk.referred_schema}.{fk.referred_table}"
+            logger.info("Skipping cross-schema FK check %s", fk_desc)
+            if skipped_cross_schema is not None:
+                skipped_cross_schema.append(fk_desc)
             continue
         p_meta = meta.tables.get(fk.referred_table)
         if p_meta is None:
@@ -888,6 +913,7 @@ def scan_schema_referential(
             return ReferentialScanReport(schema_name=schema, tolerance=tolerance)
 
         orphans: list[ReferentialOrphanFinding] = []
+        skipped_cross_schema_fks: list[str] = []
         arithmetic_discrepancies: list[ArithmeticDiscrepancy] = []
         catalog_div: CatalogPriceDivergenceSummary | None = None
         cancelled_findings: list[CancelledOrderFinding] = []
@@ -904,7 +930,9 @@ def scan_schema_referential(
             try:
                 found = execute_in_savepoint(
                     active_session,
-                    lambda ex, tm=tbl: _scan_fk_orphans_for_table(ex, schema, tm, meta),
+                    lambda ex, tm=tbl: _scan_fk_orphans_for_table(
+                        ex, schema, tm, meta, skipped_cross_schema_fks
+                    ),
                 )
                 orphans.extend(found)
             except Exception as exc:  # noqa: BLE001
@@ -916,12 +944,23 @@ def scan_schema_referential(
         inv_tbl = meta.tables.get("invoices")
         ii_tbl = meta.tables.get("invoice_items")
         pay_tbl = meta.tables.get("payments")
-        probe_clean = True
+        probe_clean: bool | None = True
         probe_narrative = (
             f"0 invoice-arithmetic discrepancies checked (tolerance={tolerance:.2f}; no invoices present)."
         )
 
-        if inv_tbl is not None and not inv_tbl.is_empty and ii_tbl is not None and pay_tbl is not None:
+        if inv_tbl is not None and not inv_tbl.is_empty and (ii_tbl is None or pay_tbl is None):
+            missing = [
+                name
+                for name, tbl_ref in (("invoice_items", ii_tbl), ("payments", pay_tbl))
+                if tbl_ref is None
+            ]
+            probe_clean = None
+            probe_narrative = (
+                f"Invoice-arithmetic probe not evaluated (tolerance={tolerance:.2f}; "
+                f"missing required table(s): {', '.join(missing)})."
+            )
+        elif inv_tbl is not None and not inv_tbl.is_empty and ii_tbl is not None and pay_tbl is not None:
             try:
                 counts = execute_in_savepoint(
                     active_session,
@@ -1015,6 +1054,7 @@ def scan_schema_referential(
                             f"WHERE status::text = 'CANCELLED' "
                             f"OR cancelled_at IS NOT NULL "
                             f"OR cancelled_by_id IS NOT NULL "
+                            f"OR (cancel_reason IS NOT NULL AND NOT ({sql_blank_text_expr('cancel_reason')})) "
                             f"ORDER BY id"
                         )
                     )
@@ -1094,6 +1134,7 @@ def scan_schema_referential(
             arithmetic_narrative=probe_narrative,
             invoice_versions_count=inv_ver_cnt,
             orphan_findings=orphans,
+            skipped_cross_schema_fks=skipped_cross_schema_fks,
             arithmetic_discrepancies=arithmetic_discrepancies,
             catalog_price_divergence=catalog_div,
             cancelled_order_findings=cancelled_findings,
@@ -1124,6 +1165,11 @@ def scan_schema_referential(
 
 def render_referential_markdown(report: ReferentialScanReport) -> str:
     """Render non-PII Markdown summary report for `ReferentialScanReport`."""
+    probe_status_label = (
+        "Not Evaluated"
+        if report.arithmetic_probe_clean is None
+        else ("Clean (0 discrepancies)" if report.arithmetic_probe_clean else "Discrepancies Found")
+    )
     lines: list[str] = [
         f"# Referential, Arithmetic & Treasury Diagnostics (`{report.schema_name}`)",
         "",
@@ -1135,7 +1181,7 @@ def render_referential_markdown(report: ReferentialScanReport) -> str:
         "|---|---|",
         f"| Schema | `{report.schema_name}` |",
         f"| Arithmetic Tolerance | {report.tolerance:.2f} |",
-        f"| Arithmetic Probe Status | {'Clean (0 discrepancies)' if report.arithmetic_probe_clean else 'Discrepancies Found'} |",
+        f"| Arithmetic Probe Status | {probe_status_label} |",
         f"| Orphan FK Findings | {len(report.orphan_findings):,} |",
         f"| Invoice Arithmetic Discrepancies | {len(report.arithmetic_discrepancies):,} |",
         f"| Cancelled Order Findings | {len(report.cancelled_order_findings):,} |",

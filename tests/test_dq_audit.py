@@ -265,7 +265,7 @@ class TestReferentialUnit:
         """Exporting JSON and Markdown to the same path raises ValueError."""
         report = ReferentialScanReport(schema_name="test")
         same_path = tmp_path / "out.json"
-        with pytest.raises(ValueError, match="same"):
+        with pytest.raises(ValueError, match="must resolve to distinct files"):
             export_referential_artifacts(report, json_path=same_path, markdown_path=same_path)
 
     def test_invalid_schema_returns_empty_report(self):
@@ -591,7 +591,7 @@ class TestCompletenessUnit:
         """Exporting to same path raises ValueError."""
         report = CompletenessScanReport(schema_name="test")
         same = tmp_path / "out.json"
-        with pytest.raises(ValueError, match="same"):
+        with pytest.raises(ValueError, match="must resolve to distinct files"):
             export_completeness_artifacts(report, json_path=same, markdown_path=same)
 
     # ---- Render Markdown ----
@@ -687,7 +687,7 @@ class TestOutliersUnit:
     def test_outliers_export_same_path_raises(self, tmp_path: Path):
         report = OutlierScanReport(schema_name="test")
         same = tmp_path / "out.json"
-        with pytest.raises(ValueError, match="same"):
+        with pytest.raises(ValueError, match="must resolve to distinct files"):
             export_outliers_artifacts(report, json_path=same, markdown_path=same)
 
     # ---- Render Markdown ----
@@ -732,12 +732,12 @@ class TestReferentialIntegration:
         db_session.execute(text("CREATE SCHEMA IF NOT EXISTS staging"))
         db_session.execute(
             text(
-                "CREATE TABLE staging._probe_expenses "
+                "CREATE TABLE staging.expenses "
                 "(id integer PRIMARY KEY, amount numeric(12,2), method varchar(32))"
             )
         )
         db_session.execute(
-            text("INSERT INTO staging._probe_expenses (id, amount, method) VALUES (1, -50.00, 'cash')")
+            text("INSERT INTO staging.expenses (id, amount, method) VALUES (1, -50.00, 'cash')")
         )
 
         unflushed = Branch()
@@ -778,7 +778,7 @@ class TestReferentialIntegration:
                         ],
                     ),
                     "expenses": TableMetadata(
-                        name="_probe_expenses",
+                        name="expenses",
                         row_count=1,
                         column_count=3,
                         is_empty=False,
@@ -794,10 +794,14 @@ class TestReferentialIntegration:
 
             rep = scan_schema_referential(session=db_session, schema="staging", schema_metadata=meta)
             assert any("aaa_missing_child" in err for err in rep.errors)
+            assert any(
+                a.table_name == "expenses" and a.amount == -50.0
+                for a in rep.treasury_amount_anomalies
+            )
 
             with db_session.no_autoflush:
                 cnt = db_session.execute(
-                    text("SELECT COUNT(*) FROM staging._probe_expenses")
+                    text("SELECT COUNT(*) FROM staging.expenses")
                 ).scalar()
             assert cnt == 1
             assert len(db_session.new) == 1
@@ -806,7 +810,7 @@ class TestReferentialIntegration:
                 db_session.expunge(unflushed)
 
     def test_cli_referential_no_runtime_warning(self, tmp_path: Path):
-        """CLI `-W error::RuntimeWarning` exits cleanly (1 = findings found)."""
+        """CLI `-W error::RuntimeWarning` exits cleanly with code 0."""
         j = tmp_path / "ref.json"
         m = tmp_path / "ref.md"
         result = subprocess.run(
@@ -821,7 +825,7 @@ class TestReferentialIntegration:
             cwd=str(Path(__file__).resolve().parent.parent),
             env={**__import__("os").environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
         )
-        assert result.returncode in (0, 1), result.stderr
+        assert result.returncode == 0, result.stderr
         assert j.exists()
         assert m.exists()
 
@@ -865,7 +869,7 @@ class TestCompletenessIntegration:
             cwd=str(Path(__file__).resolve().parent.parent),
             env={**__import__("os").environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
         )
-        assert result.returncode in (0, 1), result.stderr
+        assert result.returncode == 0, result.stderr
         assert j.exists()
 
 
@@ -907,5 +911,5 @@ class TestOutliersIntegration:
             cwd=str(Path(__file__).resolve().parent.parent),
             env={**__import__("os").environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
         )
-        assert result.returncode in (0, 1), result.stderr
+        assert result.returncode == 0, result.stderr
         assert j.exists()

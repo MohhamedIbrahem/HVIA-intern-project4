@@ -41,6 +41,21 @@ def quote_ident(ident: str) -> str:
     return '"' + ident.replace('"', '""') + '"'
 
 
+def resolve_row_key_columns(tbl: Any) -> list[str]:
+    """Return declared PK columns, or `['id']` only when present on `tbl`, else `[]`."""
+    pk = getattr(tbl, "primary_key", None)
+    if pk:
+        return list(pk)
+    if any(getattr(col, "name", None) == "id" for col in getattr(tbl, "columns", ())):
+        return ["id"]
+    return []
+
+
+def sql_blank_text_expr(col_sql: str) -> str:
+    """SQL predicate matching Python `str.strip() == ''` across spaces, tabs, newlines, and NBSP."""
+    return f"{col_sql} ~ '^[\\s\\u00A0]*$'"
+
+
 def is_sensitive_pk_column(col_name: str) -> bool:
     """Return True when a key column name may contain sensitive PII or credentials."""
     lower = col_name.lower()
