@@ -6,6 +6,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from data_quality.diagnoser import (
+        DiagnosisReport,
+        DQDimension,
+        DQIssue,
+        run_diagnosis,
+    )
     from data_quality.profiler import (
         ColumnProfile,
         NumericStats,
@@ -21,6 +27,28 @@ if TYPE_CHECKING:
         write_profile_json,
         write_profile_markdown,
     )
+    from data_quality.reporter import (
+        export_diagnosis_artifacts,
+        render_diagnosis_markdown,
+        write_diagnosis_excel,
+    )
+
+_DIAGNOSER_EXPORTS = frozenset(
+    {
+        "DQDimension",
+        "DQIssue",
+        "DiagnosisReport",
+        "run_diagnosis",
+    }
+)
+
+_REPORTER_EXPORTS = frozenset(
+    {
+        "export_diagnosis_artifacts",
+        "render_diagnosis_markdown",
+        "write_diagnosis_excel",
+    }
+)
 
 _PROFILER_EXPORTS = frozenset(
     {
@@ -42,7 +70,15 @@ _PROFILER_EXPORTS = frozenset(
 
 
 def __getattr__(name: str):
-    """Lazily expose profiler APIs without breaking `python -m data_quality.profiler`."""
+    """Lazily expose profiler, diagnoser, and reporter APIs."""
+    if name in _DIAGNOSER_EXPORTS:
+        from data_quality import diagnoser
+
+        return getattr(diagnoser, name)
+    if name in _REPORTER_EXPORTS:
+        from data_quality import reporter
+
+        return getattr(reporter, name)
     if name in _PROFILER_EXPORTS:
         from data_quality import profiler
 
@@ -52,6 +88,9 @@ def __getattr__(name: str):
 
 __all__ = [
     "ColumnProfile",
+    "DQDimension",
+    "DQIssue",
+    "DiagnosisReport",
     "NumericStats",
     "SchemaProfile",
     "TableProfile",
@@ -59,9 +98,13 @@ __all__ = [
     "TemporalStats",
     "TextStats",
     "async_profile_schema",
+    "export_diagnosis_artifacts",
     "export_profile_artifacts",
     "profile_schema",
+    "render_diagnosis_markdown",
     "render_profile_markdown",
+    "run_diagnosis",
+    "write_diagnosis_excel",
     "write_profile_json",
     "write_profile_markdown",
 ]
