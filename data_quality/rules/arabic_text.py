@@ -26,7 +26,7 @@ import re
 import sys
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -34,7 +34,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from config.logging_config import (
@@ -43,6 +42,13 @@ from config.logging_config import (
     setup_logging,
 )
 from config.settings import PROJECT_ROOT
+from data_quality.rules._utils import (
+    SENSITIVE_FIELD_COLUMNS,
+    classify_scan_error,
+    format_safe_record_id,
+    quote_ident,
+    resolve_distinct_export_paths,
+)
 from db.connection import get_app_session
 from db.inspector import SchemaMetadata, atomic_write_text, inspect_schema
 from db.queries import begin_repeatable_read_sync, validate_schema_name
@@ -72,23 +78,7 @@ ArabicIssueCode = Literal[
 SeverityLevel = Literal["HIGH", "MEDIUM", "LOW", "INFO"]
 RepairTier = Literal["Tier 1 Auto", "Tier 2 AI-Assist", "Tier 3 Human"]
 
-# Technical hashes, URLs, paths, MIME types, and contact phone/email fields excluded by default
-_DEFAULT_EXCLUDED_COLUMNS = frozenset(
-    {
-        "password_hash",
-        "phone",
-        "mobile",
-        "email",
-        "gmail",
-        "shipping_receiver_phone",
-        "image_url",
-        "avatar_url",
-        "file_url",
-        "path",
-        "mime",
-        "destination",
-    }
-)
+_DEFAULT_EXCLUDED_COLUMNS = SENSITIVE_FIELD_COLUMNS
 
 # Text columns where single interior LF newlines are intentional prose formatting
 _MULTILINE_OK_COLUMNS = frozenset(
@@ -255,11 +245,7 @@ class ArabicScanReport(BaseModel):
 # ---------------------------------------------------------------------------
 # Internal Helpers
 # ---------------------------------------------------------------------------
-def _quote_ident(ident: str) -> str:
-    """Escape and double-quote a validated PostgreSQL identifier."""
-    if not ident or "\x00" in ident:
-        raise ValueError(f"Invalid PostgreSQL identifier: {ident!r}")
-    return '"' + ident.replace('"', '""') + '"'
+_quote_ident = quote_ident
 
 
 def _hex_codepoints(chars: Sequence[str]) -> list[str]:
@@ -610,50 +596,8 @@ def detect_numeral_inconsistencies(
 # ---------------------------------------------------------------------------
 # Schema-Wide Scanner & Non-PII Reports
 # ---------------------------------------------------------------------------
-_SENSITIVE_PK_TOKENS = ("phone", "mobile", "email", "gmail", "password", "secret", "token")
-
-
-def _is_sensitive_pk_column(col_name: str) -> bool:
-    """Return True when a primary key column name could carry sensitive PII/secrets."""
-    lower = col_name.lower()
-    return lower in _DEFAULT_EXCLUDED_COLUMNS or any(tok in lower for tok in _SENSITIVE_PK_TOKENS)
-
-
-def _redact_pk_value(col: str, val: Any) -> str:
-    """Return a deterministic opaque identifier for a sensitive PK component."""
-    digest = hashlib.sha256(f"{col}:{val}".encode()).hexdigest()[:12]
-    return f"redacted:{digest}"
-
-
-def _format_safe_record_id(row: Mapping[str, Any], pk_cols: list[str], row_idx: int) -> int | str:
-    """Extract row identifier while hashing sensitive PK columns/components."""
-    if not pk_cols:
-        return row_idx
-
-    if len(pk_cols) == 1:
-        col = pk_cols[0]
-        raw_pk = row[col]
-        if _is_sensitive_pk_column(col) and raw_pk is not None:
-            return _redact_pk_value(col, raw_pk)
-        return raw_pk
-
-    parts: list[str] = []
-    for col in pk_cols:
-        raw_val = row[col]
-        if _is_sensitive_pk_column(col) and raw_val is not None:
-            parts.append(_redact_pk_value(col, raw_val))
-        else:
-            parts.append(str(raw_val))
-    return ":".join(parts)
-
-
-def _classify_scan_error(exc: Exception) -> str:
-    """Map an exception onto a fixed allowlisted error code without leaking payload details."""
-    if isinstance(exc, SQLAlchemyError):
-        return "SQL_QUERY_FAILED"
-    if isinstance(exc, ValueError):
-        return "INVALID_IDENTIFIER"
-    return "SCAN_FAILED"
+_format_safe_record_id = format_safe_record_id
+_classify_scan_error = classify_scan_error
 
 
 def _scan_table_columns_sync(
@@ -913,10 +857,12 @@ def export_arabic_diagnostics_artifacts(
     markdown_path: Path | None = None,
 ) -> tuple[ArabicScanReport, Path, Path]:
     """Run Arabic diagnostics (if `report` not supplied) and write non-PII JSON + Markdown reports."""
-    json_target = (json_path or DEFAULT_ARABIC_JSON_PATH).resolve()
-    md_target = (markdown_path or DEFAULT_ARABIC_MD_PATH).resolve()
-    if json_target == md_target:
-        raise ValueError(f"json_path and markdown_path must be distinct files: {json_target}")
+    json_target, md_target = resolve_distinct_export_paths(
+        json_path,
+        markdown_path,
+        DEFAULT_ARABIC_JSON_PATH,
+        DEFAULT_ARABIC_MD_PATH,
+    )
 
     resolved = report or scan_schema_arabic_text(schema=schema)
     atomic_write_text(json_target, resolved.model_dump_json(indent=2))
