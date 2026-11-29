@@ -40,7 +40,7 @@ from config.logging_config import (
     setup_logging,
 )
 from config.settings import PROJECT_ROOT
-from db.connection import get_app_async_session, get_app_session
+from db.connection import async_dispose_engines, get_app_async_session, get_app_session
 from db.inspector import (
     ColumnMetadata,
     SchemaMetadata,
@@ -276,7 +276,8 @@ def _column_aggregate_expressions(idx: int, col: ColumnMetadata, category: Colum
     """Build SQL aggregate SELECT items for a single column using alias prefix `c{idx}`."""
     p = f"c{idx}"
     qcol = _quote_ident(col.name)
-    distinct_expr = f"{qcol}::text" if category in {"json", "other"} else qcol
+    is_plain_json = category == "json" and (col.data_type == "json" or col.udt_name == "json")
+    distinct_expr = f"{qcol}::text" if (is_plain_json or category == "other") else qcol
 
     exprs = [
         f"COUNT(*) FILTER (WHERE {qcol} IS NULL) AS {p}_null",
@@ -501,11 +502,20 @@ def _finalize_schema_profile(
 # ---------------------------------------------------------------------------
 # Synchronous Table & Schema Profilers
 # ---------------------------------------------------------------------------
+def _begin_repeatable_read_sync(session: Session) -> None:
+    """Start an idle sync Session in a REPEATABLE READ snapshot when no tx is active."""
+    in_tx = getattr(session, "in_transaction", None)
+    conn_fn = getattr(session, "connection", None)
+    if callable(in_tx) and in_tx() is False and callable(conn_fn):
+        conn_fn(execution_options={"isolation_level": "REPEATABLE READ"})
+
+
 def _profile_table_sync_with_session(session: Session, schema: str, table: TableMetadata) -> TableProfile:
-    """Profile one table synchronously inside `session`."""
+    """Profile one table synchronously inside `session` using a consistent snapshot."""
     if table.is_empty:
         return _build_empty_table_profile(table)
 
+    _begin_repeatable_read_sync(session)
     merged: dict[str, Any] = {}
     for sql, uses_anomaly in _build_table_profile_queries(schema, table):
         params = {"anomaly_pattern": _ENCODING_ANOMALY_REGEX} if uses_anomaly else {}
@@ -544,6 +554,9 @@ def profile_schema(
 
     if max_workers < 1:
         raise ValueError(f"max_workers must be >= 1, got {max_workers}")
+
+    if session is not None:
+        _begin_repeatable_read_sync(session)
 
     meta = schema_metadata or inspect_schema(session=session, schema=schema)
     if meta.table_count == 0:
@@ -619,6 +632,10 @@ async def _profile_table_async(
             merged: dict[str, Any] = {}
             queries = _build_table_profile_queries(schema, table)
             async with session_factory() as async_session:
+                in_tx = getattr(async_session, "in_transaction", None)
+                conn_fn = getattr(async_session, "connection", None)
+                if callable(conn_fn) and (not callable(in_tx) or in_tx() is False):
+                    await conn_fn(execution_options={"isolation_level": "REPEATABLE READ"})
                 for sql, uses_anomaly in queries:
                     params = {"anomaly_pattern": _ENCODING_ANOMALY_REGEX} if uses_anomaly else {}
                     res = await async_session.execute(text(sql), params)
@@ -840,7 +857,13 @@ def export_profile_artifacts(
     if profile is not None:
         resolved = profile
     elif use_async:
-        resolved = asyncio.run(async_profile_schema(schema=schema, max_concurrency=max_concurrency))
+        async def _run_async_export() -> SchemaProfile:
+            try:
+                return await async_profile_schema(schema=schema, max_concurrency=max_concurrency)
+            finally:
+                await async_dispose_engines()
+
+        resolved = asyncio.run(_run_async_export())
     else:
         resolved = profile_schema(schema=schema, max_workers=max_concurrency)
 

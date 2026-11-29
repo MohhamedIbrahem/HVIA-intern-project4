@@ -27,7 +27,10 @@ from data_quality.profiler import (
     SchemaProfile,
     _build_table_profile_queries,
     _classify_column,
+    _profile_table_async,
+    _profile_table_sync_with_session,
     async_profile_schema,
+    export_profile_artifacts,
     profile_schema,
     render_profile_markdown,
     write_profile_json,
@@ -141,31 +144,35 @@ class TestProfilerUnit:
         assert _classify_column(_col("b", data_type="boolean", udt_name="bool")) == "boolean"
         assert _classify_column(_col("e", data_type="USER-DEFINED", udt_name="orderstatus")) == "enum"
         assert _classify_column(_col("j", data_type="json", udt_name="json")) == "json"
+        assert _classify_column(_col("jb", data_type="jsonb", udt_name="jsonb")) == "json"
 
         wide_table = TableMetadata(
             name="wide_probe",
             row_count=10,
-            column_count=7,
+            column_count=8,
             is_empty=False,
             columns=[
                 _col("id", pos=1, data_type="integer", udt_name="int4"),
                 _col("title", pos=2, data_type="character varying", udt_name="varchar"),
                 _col("payload", pos=3, data_type="json", udt_name="json"),
-                _col("amount", pos=4, data_type="numeric", udt_name="numeric"),
-                _col("created_at", pos=5, data_type="date", udt_name="date"),
-                _col("notes", pos=6, data_type="text", udt_name="text"),
-                _col("flag", pos=7, data_type="boolean", udt_name="bool"),
+                _col("payload_jsonb", pos=4, data_type="jsonb", udt_name="jsonb"),
+                _col("amount", pos=5, data_type="numeric", udt_name="numeric"),
+                _col("created_at", pos=6, data_type="date", udt_name="date"),
+                _col("notes", pos=7, data_type="text", udt_name="text"),
+                _col("flag", pos=8, data_type="boolean", udt_name="bool"),
             ],
         )
 
         queries = _build_table_profile_queries("raw", wide_table, batch_size=3)
         assert len(queries) == 3
         assert queries[0][1] is True  # contains varchar column
-        assert queries[1][1] is True  # contains text column
-        assert queries[2][1] is False  # only boolean column
+        assert queries[1][1] is False  # jsonb + numeric + date
+        assert queries[2][1] is True  # contains text column
         assert "_row_count" in queries[0][0]
         assert "_row_count" not in queries[1][0]
         assert 'COUNT(DISTINCT "payload"::text)' in queries[0][0]
+        assert 'COUNT(DISTINCT "payload_jsonb"::text)' not in queries[1][0]
+        assert 'COUNT(DISTINCT "payload_jsonb")' in queries[1][0]
 
     def test_async_semaphore_bounds_concurrency_and_isolates_failure(self, caplog):
         tables = {}
@@ -289,6 +296,127 @@ class TestProfilerUnit:
         assert "[`empty_lookup`](#table-empty_lookup)" in md_text
         assert "### Table `empty_lookup`" in md_text
         assert md_text == render_profile_markdown(profile)
+
+    def test_repeatable_read_snapshot_and_export_disposes_async_engines(
+        self, monkeypatch, tmp_path: Path
+    ):
+        table = TableMetadata(
+            name="snapshot_probe",
+            row_count=2,
+            column_count=1,
+            is_empty=False,
+            columns=[_col("id", pos=1, data_type="integer", udt_name="int4")],
+        )
+        sync_events: list[tuple[str, object]] = []
+
+        class _SyncSessionProbe:
+            def __init__(self, *, active_tx: bool):
+                self._active_tx = active_tx
+
+            def in_transaction(self) -> bool:
+                return self._active_tx
+
+            def connection(self, *, execution_options=None):
+                sync_events.append(("connection", execution_options))
+
+            def execute(self, stmt, params=None):
+                sync_events.append(("execute", str(stmt)))
+                res = MagicMock()
+                res.mappings.return_value.one.return_value = {
+                    "_row_count": 2,
+                    "c0_null": 0,
+                    "c0_distinct": 2,
+                    "c0_min": 1.0,
+                    "c0_max": 2.0,
+                    "c0_avg": 1.5,
+                    "c0_std": 0.7,
+                    "c0_q1": 1.25,
+                    "c0_med": 1.5,
+                    "c0_q3": 1.75,
+                }
+                return res
+
+        _profile_table_sync_with_session(_SyncSessionProbe(active_tx=False), "raw", table)
+        assert sync_events[0] == ("connection", {"isolation_level": "REPEATABLE READ"})
+        assert sync_events[1][0] == "execute"
+
+        sync_events.clear()
+        _profile_table_sync_with_session(_SyncSessionProbe(active_tx=True), "raw", table)
+        assert sync_events[0][0] == "execute"
+
+        async_events: list[tuple[str, object]] = []
+
+        class _AsyncSessionProbe:
+            def in_transaction(self) -> bool:
+                return False
+
+            async def connection(self, *, execution_options=None):
+                async_events.append(("connection", execution_options))
+
+            async def execute(self, stmt, params=None):
+                async_events.append(("execute", str(stmt)))
+                res = MagicMock()
+                res.mappings.return_value.one.return_value = {
+                    "_row_count": 2,
+                    "c0_null": 0,
+                    "c0_distinct": 2,
+                    "c0_min": 1.0,
+                    "c0_max": 2.0,
+                    "c0_avg": 1.5,
+                    "c0_std": 0.7,
+                    "c0_q1": 1.25,
+                    "c0_med": 1.5,
+                    "c0_q3": 1.75,
+                }
+                return res
+
+        @asynccontextmanager
+        async def _probe_factory():
+            yield _AsyncSessionProbe()
+
+        prof, err = asyncio.run(
+            _profile_table_async(asyncio.Semaphore(4), "raw", table, _probe_factory)
+        )
+        assert err is None
+        assert prof.row_count == 2
+        assert async_events[0] == ("connection", {"isolation_level": "REPEATABLE READ"})
+        assert async_events[1][0] == "execute"
+
+        import data_quality.profiler as profiler_mod
+
+        disposed_loops: list[int] = []
+
+        async def _fake_async_profile(*, schema="raw", max_concurrency=4):
+            assert schema == "raw"
+            assert max_concurrency == 4
+            return SchemaProfile(schema_name="raw")
+
+        async def _fake_dispose():
+            disposed_loops.append(id(asyncio.get_running_loop()))
+
+        monkeypatch.setattr(profiler_mod, "async_profile_schema", _fake_async_profile)
+        monkeypatch.setattr(profiler_mod, "async_dispose_engines", _fake_dispose)
+
+        export_profile_artifacts(
+            schema="raw",
+            use_async=True,
+            json_path=tmp_path / "p.json",
+            markdown_path=tmp_path / "p.md",
+        )
+        assert len(disposed_loops) == 1
+
+        async def _failing_async_profile(*, schema="raw", max_concurrency=4):
+            raise RuntimeError("boom during export")
+
+        monkeypatch.setattr(profiler_mod, "async_profile_schema", _failing_async_profile)
+        with pytest.raises(RuntimeError, match="boom during export"):
+            export_profile_artifacts(
+                schema="raw",
+                use_async=True,
+                json_path=tmp_path / "p2.json",
+                markdown_path=tmp_path / "p2.md",
+            )
+        assert len(disposed_loops) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +576,7 @@ class TestProfilerIntegration:
                     id integer PRIMARY KEY,
                     title text,
                     payload json,
+                    payload_jsonb jsonb,
                     event_date date NOT NULL,
                     val numeric(10, 2)
                 )
@@ -455,21 +584,28 @@ class TestProfilerIntegration:
             )
         )
         rows = [
-            (1, "شاي أحمر", '{"ok": 1}', "2026-01-01", 10.50),
-            (2, "ا\u0654حمد", '{"ok": 1}', "2026-01-11", 20.50),  # non-NFC
-            (3, "bad\ufffdtext", '{"ok": 2}', "2026-01-05", 30.00),  # U+FFFD
-            (4, "zero\u200bwidth", '{"ok": 3}', "2026-01-06", None),  # ZWSP
-            (5, "pres\ufb50form", None, "2026-01-07", None),  # Arabic Presentation Form
-            (6, "   ", None, "2026-01-08", None),  # whitespace-only blank
-            (7, None, None, "2026-01-09", None),  # NULL
+            (1, "شاي أحمر", '{"ok": 1}', '{"n": 1}', "2026-01-01", 10.50),
+            (2, "ا\u0654حمد", '{"ok": 1}', '{"n": 1.0}', "2026-01-11", 20.50),  # non-NFC & equal jsonb
+            (3, "bad\ufffdtext", '{"ok": 2}', '{"n": 2}', "2026-01-05", 30.00),  # U+FFFD
+            (4, "zero\u200bwidth", '{"ok": 3}', None, "2026-01-06", None),  # ZWSP
+            (5, "pres\ufb50form", None, None, "2026-01-07", None),  # Arabic Presentation Form
+            (6, "   ", None, None, "2026-01-08", None),  # whitespace-only blank
+            (7, None, None, None, "2026-01-09", None),  # NULL
         ]
-        for rid, title, payload, ev_date, val in rows:
+        for rid, title, payload, payload_jsonb, ev_date, val in rows:
             db_session.execute(
                 text(
-                    "INSERT INTO staging._probe_profile (id, title, payload, event_date, val) "
-                    "VALUES (:id, :title, CAST(:payload AS json), CAST(:ev_date AS date), :val)"
+                    "INSERT INTO staging._probe_profile (id, title, payload, payload_jsonb, event_date, val) "
+                    "VALUES (:id, :title, CAST(:payload AS json), CAST(:payload_jsonb AS jsonb), CAST(:ev_date AS date), :val)"
                 ),
-                {"id": rid, "title": title, "payload": payload, "ev_date": ev_date, "val": val},
+                {
+                    "id": rid,
+                    "title": title,
+                    "payload": payload,
+                    "payload_jsonb": payload_jsonb,
+                    "ev_date": ev_date,
+                    "val": val,
+                },
             )
 
         prof = profile_schema(session=db_session, schema="staging")
@@ -490,6 +626,11 @@ class TestProfilerIntegration:
         assert payload_col.null_count == 3
         assert payload_col.distinct_count == 3
 
+        payload_jsonb_col = cols["payload_jsonb"]
+        assert payload_jsonb_col.category == "json"
+        assert payload_jsonb_col.null_count == 4
+        assert payload_jsonb_col.distinct_count == 2
+
         date_col = cols["event_date"]
         assert date_col.temporal_stats is not None
         assert date_col.temporal_stats.min == "2026-01-01"
@@ -500,6 +641,23 @@ class TestProfilerIntegration:
         assert val_col.null_count == 4
         assert val_col.numeric_stats is not None
         assert val_col.numeric_stats.mean == pytest.approx(20.33333333, rel=1e-5)
+
+    def test_repeated_async_exports_dispose_engines_cleanly(self, tmp_path: Path):
+        p1, _, _ = export_profile_artifacts(
+            schema="raw",
+            use_async=True,
+            json_path=tmp_path / "run1.json",
+            markdown_path=tmp_path / "run1.md",
+        )
+        p2, _, _ = export_profile_artifacts(
+            schema="raw",
+            use_async=True,
+            json_path=tmp_path / "run2.json",
+            markdown_path=tmp_path / "run2.md",
+        )
+        assert p1.table_count == 42
+        assert p2.table_count == 42
+        assert p1.total_rows == p2.total_rows == 9492
 
     def test_cli_module_emits_no_runtime_warning(self, tmp_path: Path):
         json_out = tmp_path / "cli_profile.json"
