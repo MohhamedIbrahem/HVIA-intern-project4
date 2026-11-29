@@ -48,7 +48,7 @@ from db.inspector import (
     atomic_write_text,
     inspect_schema,
 )
-from db.queries import validate_schema_name
+from db.queries import begin_repeatable_read_sync, validate_schema_name
 
 logger = get_logger(__name__)
 
@@ -502,12 +502,7 @@ def _finalize_schema_profile(
 # ---------------------------------------------------------------------------
 # Synchronous Table & Schema Profilers
 # ---------------------------------------------------------------------------
-def _begin_repeatable_read_sync(session: Session) -> None:
-    """Start an idle sync Session in a REPEATABLE READ snapshot when no tx is active."""
-    in_tx = getattr(session, "in_transaction", None)
-    conn_fn = getattr(session, "connection", None)
-    if callable(in_tx) and in_tx() is False and callable(conn_fn):
-        conn_fn(execution_options={"isolation_level": "REPEATABLE READ"})
+_begin_repeatable_read_sync = begin_repeatable_read_sync
 
 
 def _profile_table_sync_with_session(session: Session, schema: str, table: TableMetadata) -> TableProfile:

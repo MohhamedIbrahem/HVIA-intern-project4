@@ -79,6 +79,7 @@ from db.models import (
 )
 from db.queries import (
     ALLOWED_SCHEMAS,
+    begin_repeatable_read_sync,
     fetch_invoice_summary_counts,
     get_model_inventory,
     get_registered_table_names,
@@ -190,6 +191,7 @@ __all__ = [
     "async_app_health_check",
     "async_dispose_engines",
     "async_health_check",
+    "begin_repeatable_read_sync",
     "dispose_engines",
     "export_schema_artifacts",
     "fetch_invoice_summary_counts",
