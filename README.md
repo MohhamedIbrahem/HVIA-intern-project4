@@ -166,7 +166,7 @@ pytest tests/ -v -m "not integration"
 pytest --cov=. --cov-report=term-missing
 ```
 
-Current suite: **253 tests** (158 unit, 95 integration), covering config/PII security, app-role privileges, public/raw definition and sequence parity, isolated schema sessions, loop-safe async lifecycle, ORM reflection parity, catalog schema inspection, concurrent SQL data profiling, Arabic text/encoding/numeral diagnostics, and duplicate, dirty-phone, manual-to-catalog, and orphan ID diagnostics.
+Current suite: **306 tests** (201 unit, 105 integration), covering config/PII security, app-role privileges, public/raw definition and sequence parity, isolated schema sessions, loop-safe async lifecycle, ORM reflection parity, catalog schema inspection, concurrent SQL data profiling, Arabic text/encoding/numeral diagnostics, duplicate/dirty-phone/manual-to-catalog/orphan diagnostics, and cross-table referential, financial arithmetic, completeness, temporal, range, and outlier diagnostics.
 
 ---
 
@@ -180,10 +180,11 @@ Current suite: **253 tests** (158 unit, 95 integration), covering config/PII sec
   - P1-T05 Database Connection Pool & Async Engine — ✅ Done (`e290431` + `9fba125`; admin and app-role engines, loop-safe async pools)
   - P1-T06 42-Table ORM Models & Query Helpers (`db/models.py`, `db/queries.py`) — ✅ Done (`99bc738` + `b4c1063`)
   - P1-T07 Test Infrastructure, Synthetic Factories & Mock Ollama (`tests/conftest.py`, `tests/fixtures/`) — ✅ Done (`b2bf2ba` + `9fba125` + `b4c1063`)
-- **Phase 2 (Data Profiling & Quality Diagnosis):** `IN_PROGRESS` (4/6 tasks — 253/253 tests passing, `ruff` clean)
+- **Phase 2 (Data Profiling & Quality Diagnosis):** `IN_PROGRESS` (5/6 tasks — 306/306 tests passing, `ruff` clean)
   - P2-T01 Schema, Constraint & Relationship Inspector (`db/inspector.py`, `docs/schema_documentation.md`) — ✅ Done (merged to `main` in PR #4 `ae7366f`)
   - P2-T02 Concurrent Automated Data Profiler (`data_quality/profiler.py`, `reports/data_profile.{json,md}`) — ✅ Done (merged to `main` in PR #5 `34480bd`)
   - P2-T03 Arabic Text & Encoding Diagnostics (`data_quality/rules/arabic_text.py`, `reports/dq_arabic_text.{json,md}`) — ✅ Done (merged to `main` in PR #6 `358c653`)
-  - P2-T04 Duplicate, Fuzzy Match & Dirty Identifier Diagnostics (`data_quality/rules/duplicates.py`, `reports/dq_duplicates.{json,md}`) — ✅ Done (`feature/p2-t04-duplicate-diagnostics`)
-  - `P2-T05` Numeric, Financial, Timestamp & Business Rule Diagnostics is next
+  - P2-T04 Duplicate, Fuzzy Match & Dirty Identifier Diagnostics (`data_quality/rules/duplicates.py`, `reports/dq_duplicates.{json,md}`) — ✅ Done (merged to `main` in PR #7 `4bbfde4`)
+  - P2-T05 Cross-Table Referential, Financial, Completeness & Outlier Audit (`data_quality/rules/{referential,completeness,outliers}.py`, `reports/dq_{referential,completeness,outliers}.{json,md}`) — ✅ Done (`feature/p2-t05-audit-rules`)
+  - `P2-T06` Pre-Repair Data Quality Diagnoser & Baseline Report is next
 - **Phase 3–6:** Pending — See implementation plan.
