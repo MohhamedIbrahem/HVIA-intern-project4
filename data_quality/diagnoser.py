@@ -23,7 +23,7 @@ import time
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
@@ -51,7 +51,7 @@ from data_quality.rules.referential import (
     scan_schema_referential,
 )
 from db.connection import get_app_session
-from db.queries import validate_schema_name
+from db.queries import begin_repeatable_read_sync, validate_schema_name
 
 logger = get_logger(__name__)
 
@@ -75,6 +75,7 @@ _SEVERITY_ORDER: dict[str, int] = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 
 DEFAULT_DIAGNOSIS_JSON_PATH = PROJECT_ROOT / "reports" / "dq_diagnosis_baseline.json"
 DEFAULT_DIAGNOSIS_MD_PATH = PROJECT_ROOT / "reports" / "dq_diagnosis_baseline.md"
+DEFAULT_DIAGNOSIS_XLSX_PATH = PROJECT_ROOT / "reports" / "dq_diagnosis_baseline.xlsx"
 
 
 # ---------------------------------------------------------------------------
@@ -120,8 +121,8 @@ class DiagnosisReport(BaseModel):
     counts_by_table: dict[str, int] = Field(default_factory=dict)
     errors: list[str] = Field(default_factory=list)
 
-    @model_validator(mode="after")
-    def _sync_counts(self) -> DiagnosisReport:
+    def sync_counts(self) -> DiagnosisReport:
+        """Recompute aggregate count maps from `self.issues`."""
         self.total_issues = len(self.issues)
         self.counts_by_dimension = dict(
             sorted(Counter(i.dimension for i in self.issues).items())
@@ -138,6 +139,10 @@ class DiagnosisReport(BaseModel):
                 tbl_ctr[i.table_name] += 1
         self.counts_by_table = dict(sorted(tbl_ctr.items()))
         return self
+
+    @model_validator(mode="after")
+    def _sync_counts(self) -> DiagnosisReport:
+        return self.sync_counts()
 
 
 # ---------------------------------------------------------------------------
@@ -255,12 +260,13 @@ def _extract_referential_issues(report: ReferentialScanReport) -> list[DQIssue]:
             )
         )
     for disc in report.arithmetic_discrepancies:
+        is_item = disc.invoice_item_id is not None
         issues.append(
             DQIssue(
                 dimension="CONSISTENCY",
                 issue_code=disc.check_code,
-                table_name="invoices",
-                record_id=disc.invoice_id,
+                table_name="invoice_items" if is_item else "invoices",
+                record_id=disc.invoice_item_id if is_item else disc.invoice_id,
                 severity=disc.severity,
                 repair_tier=disc.repair_tier,
                 diagnostic_summary=disc.diagnostic_summary,
@@ -277,6 +283,19 @@ def _extract_referential_issues(report: ReferentialScanReport) -> list[DQIssue]:
                 severity=finding.severity,
                 repair_tier=finding.repair_tier,
                 diagnostic_summary=finding.diagnostic_summary,
+                source_module="referential",
+            )
+        )
+    for movement in report.altered_treasury_movements:
+        issues.append(
+            DQIssue(
+                dimension="TREASURY",
+                issue_code=f"ALTERED_{movement.entity_type.upper()}_{movement.action.upper()}",
+                table_name="audit_logs",
+                column_name=movement.entity_type,
+                severity="HIGH" if movement.deleted_or_missing_count > 0 else "MEDIUM",
+                repair_tier="Tier 3 Human",
+                diagnostic_summary=movement.diagnostic_summary,
                 source_module="referential",
             )
         )
@@ -335,6 +354,7 @@ def _extract_completeness_issues(report: CompletenessScanReport) -> list[DQIssue
                 dimension="TEMPORAL",
                 issue_code=tv.issue_code,
                 table_name=tv.table_name,
+                column_name=tv.column_pair,
                 record_id=tv.record_id,
                 severity=tv.severity,
                 repair_tier=tv.repair_tier,
@@ -441,14 +461,27 @@ def run_diagnosis(
     completeness_report: CompletenessScanReport | None = None
     outliers_report: OutlierScanReport | None = None
 
+    def _run_isolated(active_session: Session, fn: Any) -> Any:
+        begin_nested = getattr(active_session, "begin_nested", None)
+        if callable(begin_nested):
+            with begin_nested():
+                return fn()
+        return fn()
+
     def _run(active_session: Session) -> None:
         nonlocal arabic_report, duplicates_report, referential_report
         nonlocal completeness_report, outliers_report
 
+        begin_repeatable_read_sync(active_session)
+
         # 1. Arabic text diagnostics
         try:
-            arabic_report = scan_schema_arabic_text(session=active_session, schema=schema)
+            arabic_report = _run_isolated(
+                active_session,
+                lambda: scan_schema_arabic_text(session=active_session, schema=schema),
+            )
             all_issues.extend(_extract_arabic_issues(arabic_report))
+            errors.extend(f"arabic_text: {err}" for err in arabic_report.errors)
             logger.info("Arabic scan: %d issues", sum(len(c.issues) for c in arabic_report.columns))
         except Exception as exc:  # noqa: BLE001
             msg = f"arabic_text: {type(exc).__name__}: {exc}"
@@ -457,8 +490,12 @@ def run_diagnosis(
 
         # 2. Duplicate detection
         try:
-            duplicates_report = scan_schema_duplicates(session=active_session, schema=schema)
+            duplicates_report = _run_isolated(
+                active_session,
+                lambda: scan_schema_duplicates(session=active_session, schema=schema),
+            )
             all_issues.extend(_extract_duplicate_issues(duplicates_report))
+            errors.extend(f"duplicates: {err}" for err in duplicates_report.errors)
             logger.info(
                 "Duplicate scan: %d clusters, %d dirty phones, %d catalog matches",
                 len(duplicates_report.duplicate_clusters),
@@ -472,8 +509,12 @@ def run_diagnosis(
 
         # 3. Referential integrity + financial audit
         try:
-            referential_report = scan_schema_referential(session=active_session, schema=schema)
+            referential_report = _run_isolated(
+                active_session,
+                lambda: scan_schema_referential(session=active_session, schema=schema),
+            )
             all_issues.extend(_extract_referential_issues(referential_report))
+            errors.extend(f"referential: {err}" for err in referential_report.errors)
             logger.info(
                 "Referential scan: %d orphans, %d arithmetic, %d cancelled, %d treasury",
                 len(referential_report.orphan_findings),
@@ -488,8 +529,12 @@ def run_diagnosis(
 
         # 4. Completeness + temporal + range audit
         try:
-            completeness_report = scan_schema_completeness(session=active_session, schema=schema)
+            completeness_report = _run_isolated(
+                active_session,
+                lambda: scan_schema_completeness(session=active_session, schema=schema),
+            )
             all_issues.extend(_extract_completeness_issues(completeness_report))
+            errors.extend(f"completeness: {err}" for err in completeness_report.errors)
             logger.info(
                 "Completeness scan: %d metric violations, %d conditional, %d temporal, %d range",
                 sum(1 for m in completeness_report.column_metrics if m.status == "VIOLATION"),
@@ -504,8 +549,12 @@ def run_diagnosis(
 
         # 5. Statistical outlier detection
         try:
-            outliers_report = scan_schema_outliers(session=active_session, schema=schema)
+            outliers_report = _run_isolated(
+                active_session,
+                lambda: scan_schema_outliers(session=active_session, schema=schema),
+            )
             all_issues.extend(_extract_outlier_issues(outliers_report))
+            errors.extend(f"outliers: {err}" for err in outliers_report.errors)
             logger.info(
                 "Outlier scan: %d findings across %d metrics",
                 len(outliers_report.findings),
@@ -571,6 +620,12 @@ def _cli_main() -> int:
         default=DEFAULT_DIAGNOSIS_MD_PATH,
         help="Markdown report output path",
     )
+    parser.add_argument(
+        "--xlsx-out",
+        type=Path,
+        default=DEFAULT_DIAGNOSIS_XLSX_PATH,
+        help="Excel report output path",
+    )
     args = parser.parse_args()
 
     try:
@@ -584,7 +639,12 @@ def _cli_main() -> int:
     # Lazy import reporter to keep diagnoser importable without openpyxl for unit tests
     from data_quality.reporter import export_diagnosis_artifacts
 
-    export_diagnosis_artifacts(report, json_path=args.json_out, markdown_path=args.md_out)
+    export_diagnosis_artifacts(
+        report,
+        json_path=args.json_out,
+        markdown_path=args.md_out,
+        xlsx_path=args.xlsx_out,
+    )
     return 0 if not report.errors else 1
 
 

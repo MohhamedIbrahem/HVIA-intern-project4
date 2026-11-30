@@ -640,11 +640,14 @@ def _scan_fk_orphans_for_table(
                 rec_id = str(rec_id)
             if len(fk.columns) == 1:
                 raw_fk = row["fk_0"]
-                orphan_val: int | str = (
-                    redact_pk_value(fk.columns[0], raw_fk)
-                    if is_sensitive_pk_column(fk.columns[0])
-                    else raw_fk
-                )
+                if (
+                    is_sensitive_pk_column(fk.columns[0])
+                    or not isinstance(raw_fk, int)
+                    or isinstance(raw_fk, bool)
+                ):
+                    orphan_val: int | str = redact_pk_value(fk.columns[0], raw_fk)
+                else:
+                    orphan_val = raw_fk
             else:
                 fk_map = {cc: row[f"fk_{i}"] for i, cc in enumerate(fk.columns)}
                 orphan_val = str(format_safe_record_id(fk_map, fk.columns, idx))

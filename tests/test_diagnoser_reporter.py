@@ -772,6 +772,7 @@ class TestDiagnoserIntegration:
         """CLI `-W error::RuntimeWarning` exits cleanly with code 0."""
         j = tmp_path / "diag.json"
         m = tmp_path / "diag.md"
+        x = tmp_path / "diag.xlsx"
         result = subprocess.run(
             [
                 sys.executable,
@@ -785,6 +786,8 @@ class TestDiagnoserIntegration:
                 str(j),
                 "--md-out",
                 str(m),
+                "--xlsx-out",
+                str(x),
             ],
             capture_output=True,
             text=True,
@@ -798,3 +801,111 @@ class TestDiagnoserIntegration:
         assert result.returncode == 0, result.stderr
         assert j.exists()
         assert m.exists()
+        assert x.exists()
+
+
+class TestCodeRabbitFixesUnit:
+    """Regression tests for PR #9 CodeRabbit findings."""
+
+    def test_in_place_issue_mutation_syncs_counts_on_render(self):
+        report = DiagnosisReport(schema_name="test")
+        report.issues.append(
+            DQIssue(
+                dimension="COMPLETENESS",
+                issue_code="X",
+                table_name="invoices",
+                severity="HIGH",
+                repair_tier="Tier 1 Auto",
+                diagnostic_summary="expected A | observed B",
+                source_module="completeness",
+            )
+        )
+        md = render_diagnosis_markdown(report)
+        assert report.total_issues == 1
+        assert report.counts_by_severity == {"HIGH": 1}
+        assert "**1**" in md
+        assert r"expected A \| observed B" in md
+
+    def test_invoice_item_id_and_altered_treasury_preserved(self):
+        from data_quality.rules.referential import AlteredTreasuryMovement
+
+        report = _make_referential_report(
+            arithmetic_discrepancies=[
+                ArithmeticDiscrepancy(
+                    invoice_id=10,
+                    invoice_item_id=77,
+                    check_code="LINE_TOTAL_MISMATCH",
+                    expected_value=100.0,
+                    actual_value=90.0,
+                    variance=-10.0,
+                    severity="HIGH",
+                    diagnostic_summary="item mismatch",
+                ),
+            ],
+            altered_treasury_movements=[
+                AlteredTreasuryMovement(
+                    entity_type="expense",
+                    action="DELETE",
+                    event_count=2,
+                    still_existing_count=0,
+                    deleted_or_missing_count=2,
+                    diagnostic_summary="2 deleted expenses",
+                ),
+            ],
+        )
+        issues = _extract_referential_issues(report)
+        item_issue = next(i for i in issues if i.issue_code == "LINE_TOTAL_MISMATCH")
+        assert item_issue.table_name == "invoice_items"
+        assert item_issue.record_id == 77
+        treasury_issue = next(i for i in issues if i.issue_code == "ALTERED_EXPENSE_DELETE")
+        assert treasury_issue.dimension == "TREASURY"
+        assert treasury_issue.severity == "HIGH"
+
+    def test_temporal_issue_preserves_column_pair(self):
+        report = _make_completeness_report(
+            temporal_violations=[
+                TemporalBoundsViolation(
+                    table_name="customers",
+                    record_id=2,
+                    issue_code="UPDATED_BEFORE_CREATED",
+                    column_pair="updated_at < created_at",
+                    severity="MEDIUM",
+                    repair_tier="Tier 1 Auto",
+                    diagnostic_summary="updated before created",
+                ),
+            ],
+        )
+        issues = _extract_completeness_issues(report)
+        assert issues[0].column_name == "updated_at < created_at"
+
+    def test_export_xlsx_collision_raises_before_writing(self, tmp_path: Path):
+        report = DiagnosisReport(schema_name="test")
+        j = tmp_path / "out.json"
+        m = tmp_path / "out.md"
+        with pytest.raises(ValueError, match="distinct file"):
+            export_diagnosis_artifacts(report, json_path=j, markdown_path=m, xlsx_path=j)
+        assert not j.exists()
+        assert not m.exists()
+
+        with pytest.raises(ValueError, match="distinct file"):
+            export_diagnosis_artifacts(report, json_path=j, markdown_path=m, xlsx_path=m)
+        assert not j.exists()
+        assert not m.exists()
+
+    def test_subreport_errors_propagated(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from data_quality import diagnoser
+
+        monkeypatch.setattr(
+            diagnoser,
+            "scan_schema_arabic_text",
+            lambda **kw: _make_arabic_report(errors=["customers.name: SQL_QUERY_FAILED"]),
+        )
+        monkeypatch.setattr(diagnoser, "scan_schema_duplicates", lambda **kw: _make_duplicates_report())
+        monkeypatch.setattr(diagnoser, "scan_schema_referential", lambda **kw: _make_referential_report())
+        monkeypatch.setattr(diagnoser, "scan_schema_completeness", lambda **kw: _make_completeness_report())
+        monkeypatch.setattr(diagnoser, "scan_schema_outliers", lambda **kw: _make_outlier_report())
+
+        rep = run_diagnosis(session=MagicMock(), schema="raw")
+        assert rep.errors == ["arabic_text: customers.name: SQL_QUERY_FAILED"]
