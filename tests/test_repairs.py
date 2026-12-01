@@ -171,6 +171,15 @@ class TestRepairsIntegration:
         and `dq_audit.ai_suggestions` record while keeping historical prices intact.
         """
         db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        for tbl in (
+            "payments",
+            "manual_product_suggestions",
+            "invoice_items",
+            "invoices",
+            "products",
+            "customers",
+        ):
+            db_session.execute(text(f"DROP TABLE IF EXISTS analytics.{tbl} CASCADE"))
         db_session.execute(
             text(
                 "CREATE TABLE analytics.customers ("
@@ -324,3 +333,151 @@ class TestRepairsIntegration:
             {"bid": rep.batch_id},
         ).scalar_one()
         assert ai_cnt >= 2
+
+    def test_coderabbit_edge_cases_schema_guards_ambiguity_and_parity_rollback(
+        self, db_session, monkeypatch
+    ):
+        """
+        Cover:
+        - identical source/target schema rejected
+        - missing/tableless source schema rejected
+        - TIER3_REVIEW preserved when category inference succeeds later
+        - empty catalog manual item flagged TIER2_NO_CATALOG_CANDIDATES
+        - duplicate catalog product name flagged TIER2_AMBIGUOUS_CATALOG_PRODUCT_ID
+        - offline category inference flagged TIER2_AI_OFFLINE_CATEGORY
+        - parity mismatch rolls back clone & marks batch FAILED
+        """
+        with pytest.raises(ValueError, match="must be distinct"):
+            run_repairs(session=db_session, source_schema="staging", target_schema="staging")
+
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        for tbl in (
+            "payments",
+            "manual_product_suggestions",
+            "invoice_items",
+            "invoices",
+            "products",
+            "customers",
+        ):
+            db_session.execute(text(f"DROP TABLE IF EXISTS analytics.{tbl} CASCADE"))
+
+        # Empty source schema -> ValueError
+        with pytest.raises(ValueError, match="contains no tables"):
+            run_repairs(session=db_session, source_schema="analytics", target_schema="staging")
+
+        # Setup edge-case tables: temporal anomaly on product + duplicate product names + empty-norm manual item
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.products ("
+                "id integer PRIMARY KEY, name varchar(120), category_id integer, "
+                "created_at timestamptz, updated_at timestamptz)"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.products VALUES "
+                "(10, 'عرض 6 قطع', NULL, NOW(), NOW() - interval '1 day'),"
+                "(20, 'عرض 6 قطع', NULL, NOW(), NOW())"
+            )
+        )
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.manual_product_suggestions "
+                "(id integer PRIMARY KEY, name varchar(120))"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.manual_product_suggestions VALUES "
+                "(1, 'عرض ٦ قطع'), (2, '   ')"
+            )
+        )
+
+        # Case A: offline AI flags TIER2_AI_OFFLINE_CATEGORY
+        off_client = MagicMock(spec=OllamaClient)
+        off_client.is_available.return_value = False
+        rep_off = run_repairs(
+            session=db_session,
+            source_schema="analytics",
+            target_schema="staging",
+            advisor=AIAdvisor(client=off_client),
+            approved_taxonomy=["أطقم هدايا"],
+        )
+        assert rep_off.tier3_flagged_unresolved >= 2
+        p10_flags = db_session.execute(
+            text("SELECT _dq_flags FROM staging.products WHERE id = 10")
+        ).scalar_one()
+        assert "TIER2_AI_OFFLINE_CATEGORY" in p10_flags
+
+        # Case B: online AI -> temporal TIER3_REVIEW preserved + ambiguous catalog ID flagged
+        on_client = MagicMock(spec=OllamaClient)
+        on_client.is_available.return_value = True
+
+        def _fake_gen(prompt: str, **kwargs):
+            if "Group these Arabic product names" in prompt:
+                return {"groups": [{"canonical": "عرض 6 قطع", "members": ["عرض 6 قطع"], "confidence": 0.95}]}
+            if "Manual entry:" in prompt:
+                return {"matched_candidate": "عرض 6 قطع", "confidence": 0.95}
+            if "Approved taxonomy" in prompt:
+                return {"category": "أطقم هدايا", "confidence": 0.95}
+            return None
+
+        on_client.generate_json.side_effect = _fake_gen
+        rep_on = run_repairs(
+            session=db_session,
+            source_schema="analytics",
+            target_schema="staging",
+            advisor=AIAdvisor(client=on_client),
+            approved_taxonomy=["أطقم هدايا"],
+        )
+        p10 = db_session.execute(
+            text("SELECT _dq_status, _suggested_category FROM staging.products WHERE id = 10")
+        ).mappings().one()
+        # Product 10 has TEMPORAL_ANOMALY so _dq_status stays TIER3_REVIEW even after category inference
+        assert p10["_dq_status"] == "TIER3_REVIEW"
+        assert p10["_suggested_category"] == "أطقم هدايا"
+        # Product 20 had no temporal anomaly -> becomes TIER2_AI_RESOLVED
+        p20_status = db_session.execute(
+            text("SELECT _dq_status FROM staging.products WHERE id = 20")
+        ).scalar_one()
+        assert p20_status == "TIER2_AI_RESOLVED"
+
+        # Ambiguous catalog match flagged instead of picking arbitrary ID
+        m1_flags = db_session.execute(
+            text("SELECT _dq_flags FROM staging.manual_product_suggestions WHERE id = 1")
+        ).scalar_one()
+        assert "TIER2_AMBIGUOUS_CATALOG_PRODUCT_ID" in m1_flags
+        m2_flags = db_session.execute(
+            text("SELECT _dq_flags FROM staging.manual_product_suggestions WHERE id = 2")
+        ).scalar_one()
+        assert "TIER2_NO_CATALOG_CANDIDATES" in m2_flags
+        assert rep_on.tier2_manual_matches_applied == 0
+
+        # Case C: Parity mismatch rolls back staging changes and marks batch FAILED
+        from data_quality import transform_rules
+        from data_quality.transform_rules import ParityCheckSummary
+
+        monkeypatch.setattr(
+            transform_rules,
+            "verify_staging_parity",
+            lambda *a, **kw: ParityCheckSummary(
+                tables_checked=2,
+                row_count_mismatches={"products": (2, 1)},
+                all_parity_ok=False,
+            ),
+        )
+        # Drop staging.products first so rollback proves it remains absent
+        db_session.execute(text("DROP TABLE IF EXISTS staging.products CASCADE"))
+        rep_fail = run_repairs(
+            session=db_session,
+            source_schema="analytics",
+            target_schema="staging",
+            advisor=AIAdvisor(client=off_client),
+        )
+        assert rep_fail.parity is not None and rep_fail.parity.all_parity_ok is False
+        assert db_session.execute(text("SELECT to_regclass('staging.products')")).scalar_one() is None
+        fail_status = db_session.execute(
+            text("SELECT status FROM dq_audit.repair_batches WHERE batch_id = :bid"),
+            {"bid": rep_fail.batch_id},
+        ).scalar_one()
+        assert fail_status == "FAILED"

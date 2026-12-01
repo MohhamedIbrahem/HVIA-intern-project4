@@ -50,6 +50,7 @@ from ai.advisor import (
     compute_cluster_hash,
     deterministic_payment_fallback,
 )
+from ai.sanitizer import sanitize_text
 from config.logging_config import get_logger, log_execution
 from data_quality.repairer import (
     RepairLogger,
@@ -197,7 +198,7 @@ def _append_dq_flag(
 ) -> None:
     q_s, q_t, q_pk = quote_ident(schema), quote_ident(table), quote_ident(pk_col)
     row = session.execute(
-        text(f"SELECT _dq_flags FROM {q_s}.{q_t} WHERE {q_pk} = :pk"),
+        text(f"SELECT _dq_flags, _dq_status FROM {q_s}.{q_t} WHERE {q_pk} = :pk"),
         {"pk": pk_val},
     ).mappings().first()
     if row is None:
@@ -211,12 +212,15 @@ def _append_dq_flag(
     if flag not in flags:
         flags.append(flag)
     new_flags = json.dumps(flags, ensure_ascii=False)
-    if status is not None:
+    cur_status = str(row["_dq_status"] or "")
+    # Never downgrade an existing TIER3_REVIEW status while another review flag remains
+    effective_status = status if (status is not None and (status == "TIER3_REVIEW" or cur_status != "TIER3_REVIEW")) else None
+    if effective_status is not None:
         session.execute(
             text(
                 f"UPDATE {q_s}.{q_t} SET _dq_flags = :flags, _dq_status = :status WHERE {q_pk} = :pk"
             ),
-            {"flags": new_flags, "status": status, "pk": pk_val},
+            {"flags": new_flags, "status": effective_status, "pk": pk_val},
         )
     else:
         session.execute(
@@ -263,10 +267,13 @@ def clone_raw_to_staging(
     """
     src = validate_schema_name(source_schema)
     dst = assert_mutable_schema(target_schema)
+    if src == dst:
+        raise ValueError(f"Source and target schemas must be distinct, got {src!r}")
+    meta = metadata or inspect_schema(schema=src, session=session)
+    if not meta.tables:
+        raise ValueError(f"Source schema {src!r} does not exist or contains no tables.")
     ensure_dq_audit_schema(session)
     session.execute(text(f"CREATE SCHEMA IF NOT EXISTS {quote_ident(dst)}"))
-
-    meta = metadata or inspect_schema(schema=src, session=session)
     q_src = quote_ident(src)
     q_dst = quote_ident(dst)
 
@@ -413,13 +420,14 @@ def run_repairs(
     """
     src = validate_schema_name(source_schema)
     dst = assert_mutable_schema(target_schema)
+    if src == dst:
+        raise ValueError(f"Source and target schemas must be distinct, got {src!r}")
     t0 = time.monotonic()
 
     def _execute(active_session: Session) -> RepairPipelineReport:
         meta = inspect_schema(schema=src, session=active_session)
-        cloned = clone_raw_to_staging(
-            active_session, source_schema=src, target_schema=dst, metadata=meta
-        )
+        if not meta.tables:
+            raise ValueError(f"Source schema {src!r} does not exist or contains no tables.")
 
         repairer = RepairLogger(session=active_session, executed_by=executed_by)
         adv = advisor if advisor is not None else AIAdvisor()
@@ -438,8 +446,13 @@ def run_repairs(
         cat_skip_reason: str | None = None
 
         q_dst = quote_ident(dst)
+        batch_id = repairer.start_batch(notes=f"P3-T04 Tier-1 & Tier-2 repairs ({src} -> {dst})")
 
-        with repairer.batch(notes=f"P3-T04 Tier-1 & Tier-2 repairs ({src} -> {dst})") as batch_id:
+        sp = active_session.begin_nested()
+        try:
+            cloned = clone_raw_to_staging(
+                active_session, source_schema=src, target_schema=dst, metadata=meta
+            )
             # --- Step 2a: Deterministic Tier-1 Arabic text cleaning ---
             for tbl_name, col_name, multiline in TIER1_ARABIC_TEXT_TARGETS:
                 if tbl_name not in meta.tables:
@@ -620,14 +633,12 @@ def run_repairs(
                 clusters = cluster_duplicate_records(
                     prod_pairs, table_name="products", column_name="name", threshold=85.0
                 )
-                name_to_ids: dict[str, list[int]] = defaultdict(list)
-                for pid, pname, _ in catalog_products:
-                    name_to_ids[pname].append(pid)
+                pid_to_name = {pid: pname for pid, pname, _ in catalog_products}
 
                 for cl in clusters:
                     cand_names = list(
                         dict.fromkeys(
-                            pname for pid, pname, _ in catalog_products if pid in set(cl.record_ids)
+                            pid_to_name[pid] for pid in cl.record_ids if int(pid) in pid_to_name
                         )
                     )
                     if len(cand_names) < 2:
@@ -642,6 +653,17 @@ def run_repairs(
                             tier3_unresolved += 1
                         continue
 
+                    # Map sanitized form -> cluster product IDs so redacted variants remain mapped
+                    sanitized_to_pids: dict[str, list[int]] = defaultdict(list)
+                    raw_to_pids: dict[str, list[int]] = defaultdict(list)
+                    for pid in cl.record_ids:
+                        pid_int = int(pid)
+                        raw_name = pid_to_name.get(pid_int)
+                        if raw_name is None:
+                            continue
+                        raw_to_pids[raw_name].append(pid_int)
+                        sanitized_to_pids[sanitize_text(raw_name)].append(pid_int)
+
                     adj = adv.adjudicate_cluster(cand_names)
                     repairer.record_ai_suggestion(
                         prompt_hash=c_hash,
@@ -652,9 +674,12 @@ def run_repairs(
                         batch_id=batch_id,
                     )
                     if adj.status in {"ACCEPTED", "CACHE_HIT"}:
+                        applied_pids: set[int] = set()
                         for grp in adj.groups:
                             for member in grp.members:
-                                for pid in name_to_ids.get(member, []):
+                                target_pids = sanitized_to_pids.get(member) or raw_to_pids.get(member, [])
+                                for pid in target_pids:
+                                    applied_pids.add(pid)
                                     repairer.apply_repair(
                                         batch_id=batch_id,
                                         schema_name=dst,
@@ -672,6 +697,13 @@ def run_repairs(
                                         active_session, dst, "products", pid,
                                         "TIER2_AI_CANONICAL_PRODUCT", status="TIER2_AI_RESOLVED",
                                     )
+                        for pid in cl.record_ids:
+                            if int(pid) not in applied_pids:
+                                _append_dq_flag(
+                                    active_session, dst, "products", int(pid),
+                                    "TIER2_CLUSTER_MEMBER_UNMAPPED", status="TIER3_REVIEW",
+                                )
+                                tier3_unresolved += 1
                         tier2_clusters += 1
                     else:
                         for pid in cl.record_ids:
@@ -682,12 +714,15 @@ def run_repairs(
                             tier3_unresolved += 1
 
             # --- Step 3b: Manual Product -> Catalog Matching ---
-            catalog_by_name = {pname: pid for pid, pname, _ in catalog_products}
+            catalog_ids_by_name: dict[str, list[int]] = defaultdict(list)
+            for pid, pname, _ in catalog_products:
+                catalog_ids_by_name[pname].append(pid)
+
             for tbl_name, name_col, where_extra in (
                 ("manual_product_suggestions", "name", "WHERE name IS NOT NULL"),
                 ("invoice_items", "product_name", "WHERE manual_product = TRUE AND product_name IS NOT NULL"),
             ):
-                if tbl_name not in meta.tables or not catalog_products:
+                if tbl_name not in meta.tables:
                     continue
                 q_tbl, q_col = quote_ident(tbl_name), quote_ident(name_col)
                 m_rows = active_session.execute(
@@ -702,6 +737,12 @@ def run_repairs(
                 for mtext, rids in grouped_ids.items():
                     top_cands, _ = _top_catalog_candidates(mtext, catalog_products, limit=5)
                     if not top_cands:
+                        for rid in rids:
+                            _append_dq_flag(
+                                active_session, dst, tbl_name, rid,
+                                "TIER2_NO_CATALOG_CANDIDATES", status="TIER3_REVIEW",
+                            )
+                            tier3_unresolved += 1
                         continue
                     if not ai_ready:
                         for rid in rids:
@@ -722,9 +763,15 @@ def run_repairs(
                         status=match_res.status,
                         batch_id=batch_id,
                     )
-                    if match_res.status == "ACCEPTED" and match_res.matched_candidate in catalog_by_name:
+                    matched_ids = (
+                        catalog_ids_by_name.get(match_res.matched_candidate, [])
+                        if match_res.matched_candidate is not None
+                        else []
+                    )
+                    if match_res.status == "ACCEPTED" and len(matched_ids) == 1:
                         matched_name = match_res.matched_candidate
-                        matched_pid = catalog_by_name[matched_name]
+                        assert matched_name is not None
+                        matched_pid = matched_ids[0]
                         for rid in rids:
                             repairer.apply_repair(
                                 batch_id=batch_id,
@@ -756,10 +803,15 @@ def run_repairs(
                             )
                             tier2_manual += 1
                     else:
+                        flag_code = (
+                            "TIER2_AMBIGUOUS_CATALOG_PRODUCT_ID"
+                            if match_res.status == "ACCEPTED" and len(matched_ids) > 1
+                            else f"TIER2_UNMATCHED_{match_res.status}"
+                        )
                         for rid in rids:
                             _append_dq_flag(
                                 active_session, dst, tbl_name, rid,
-                                f"TIER2_UNMATCHED_{match_res.status}", status="TIER3_REVIEW",
+                                flag_code, status="TIER3_REVIEW",
                             )
                             tier3_unresolved += 1
 
@@ -791,46 +843,99 @@ def run_repairs(
             # --- Step 3d: Taxonomy-Gated Category Inference ---
             if not approved_taxonomy:
                 cat_skip_reason = "no_approved_taxonomy"
-            elif "products" in meta.tables and ai_ready:
+            elif "products" in meta.tables:
                 uncat = active_session.execute(
                     text(
                         f"SELECT id, name FROM {q_dst}.products "
                         "WHERE category_id IS NULL AND name IS NOT NULL ORDER BY id"
                     )
                 ).mappings().all()
-                for r in uncat:
-                    pid = int(r["id"])
-                    cat_res = adv.infer_category(str(r["name"]), approved_taxonomy)
-                    if cat_res.status == "ACCEPTED" and cat_res.category is not None:
-                        repairer.apply_repair(
-                            batch_id=batch_id,
-                            schema_name=dst,
-                            table_name="products",
-                            record_pk=pid,
-                            column_name="_suggested_category",
-                            new_value=cat_res.category,
-                            rule_id="TIER2_AI_CATEGORY_INFER",
-                            reason=f"Taxonomy-gated inference (conf={cat_res.confidence:.2f})",
-                            tier="Tier 2 AI-Assist",
-                            raw_pk=pid,
-                            entity_type="products",
-                        )
+                if not ai_ready:
+                    for r in uncat:
                         _append_dq_flag(
-                            active_session, dst, "products", pid,
-                            "TIER2_AI_CATEGORY_INFERRED", status="TIER2_AI_RESOLVED",
-                        )
-                        tier2_cat += 1
-                    else:
-                        _append_dq_flag(
-                            active_session, dst, "products", pid,
-                            f"TIER2_CATEGORY_{cat_res.status}", status="TIER3_REVIEW",
+                            active_session, dst, "products", int(r["id"]),
+                            "TIER2_AI_OFFLINE_CATEGORY", status="TIER3_REVIEW",
                         )
                         tier3_unresolved += 1
+                else:
+                    for r in uncat:
+                        pid = int(r["id"])
+                        pname = str(r["name"])
+                        cat_res = adv.infer_category(pname, approved_taxonomy)
+                        cat_hash = compute_catalog_match_hash(f"cat:{pid}:{pname}", approved_taxonomy)
+                        repairer.record_ai_suggestion(
+                            prompt_hash=cat_hash,
+                            input_summary=f"products#{pid} category inference",
+                            suggestion_json=cat_res.model_dump(mode="json"),
+                            validator_result=cat_res.validator_reason or "PASS",
+                            status=cat_res.status,
+                            batch_id=batch_id,
+                        )
+                        if cat_res.status == "ACCEPTED" and cat_res.category is not None:
+                            repairer.apply_repair(
+                                batch_id=batch_id,
+                                schema_name=dst,
+                                table_name="products",
+                                record_pk=pid,
+                                column_name="_suggested_category",
+                                new_value=cat_res.category,
+                                rule_id="TIER2_AI_CATEGORY_INFER",
+                                reason=f"Taxonomy-gated inference (conf={cat_res.confidence:.2f})",
+                                tier="Tier 2 AI-Assist",
+                                raw_pk=pid,
+                                entity_type="products",
+                            )
+                            _append_dq_flag(
+                                active_session, dst, "products", pid,
+                                "TIER2_AI_CATEGORY_INFERRED", status="TIER2_AI_RESOLVED",
+                            )
+                            tier2_cat += 1
+                        else:
+                            _append_dq_flag(
+                                active_session, dst, "products", pid,
+                                f"TIER2_CATEGORY_{cat_res.status}", status="TIER3_REVIEW",
+                            )
+                            tier3_unresolved += 1
 
-        # --- Step 4: Verify Row & Financial Parity ---
-        parity = verify_staging_parity(
-            active_session, source_schema=src, target_schema=dst, metadata=meta
-        )
+            # --- Step 4: Verify Row & Financial Parity inside rollback scope ---
+            parity = verify_staging_parity(
+                active_session, source_schema=src, target_schema=dst, metadata=meta
+            )
+            if not parity.all_parity_ok:
+                sp.rollback()
+                repairer.complete_batch(batch_id, status="FAILED", notes="Staging parity mismatch")
+                return RepairPipelineReport(
+                    batch_id=batch_id,
+                    source_schema=src,
+                    target_schema=dst,
+                    duration_seconds=round(time.monotonic() - t0, 2),
+                    tables_cloned=cloned,
+                    tier1_arabic_repairs=tier1_arabic,
+                    tier1_payment_repairs=tier1_payment,
+                    tier1_phone_repairs=tier1_phone,
+                    tier1_phone_nulled=tier1_phone_nulled,
+                    tier1_temporal_flagged=tier1_temporal,
+                    tier2_product_clusters_resolved=tier2_clusters,
+                    tier2_manual_matches_applied=tier2_manual,
+                    tier2_duplicate_customers_flagged=tier2_dup_cust,
+                    tier2_categories_inferred=tier2_cat,
+                    tier3_flagged_unresolved=tier3_unresolved,
+                    ai_offline_fallback=ai_offline,
+                    category_inference_skipped_reason=cat_skip_reason,
+                    parity=parity,
+                )
+            sp.commit()
+        except Exception:
+            if sp.is_active:
+                sp.rollback()
+            try:
+                with active_session.begin_nested():
+                    repairer.complete_batch(batch_id, status="FAILED")
+            except Exception:
+                logger.exception("Could not record FAILED batch status: batch_id=%s", batch_id)
+            raise
+
+        repairer.complete_batch(batch_id, status="COMPLETED")
         duration = round(time.monotonic() - t0, 2)
         report = RepairPipelineReport(
             batch_id=batch_id,
