@@ -41,7 +41,7 @@ from data_quality.repairer import (
 class TestRepairerUnit:
     """Immutability guard, DDL completeness, and serialization round-trips."""
 
-    @pytest.mark.parametrize("raw_name", ["raw", "RAW", " Raw "])
+    @pytest.mark.parametrize("raw_name", ["raw", "RAW", " Raw ", "dq_audit", "DQ_AUDIT"])
     def test_targeting_raw_schema_raises_permission_error(self, raw_name: str):
         with pytest.raises(PermissionError, match="immutable|read-only"):
             assert_mutable_schema(raw_name)
@@ -316,3 +316,64 @@ class TestRepairLogIntegration:
             {"bid": failed_bid},
         ).mappings().one()
         assert status_row["status"] == "FAILED"
+
+    def test_batch_state_machine_and_rollback_savepoint_atomicity(self, db_session):
+        ensure_dq_audit_schema(db_session)
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS staging"))
+        db_session.execute(
+            text("CREATE TABLE staging._test_atomic_p3t03 (id integer PRIMARY KEY, label text)")
+        )
+        db_session.execute(
+            text("INSERT INTO staging._test_atomic_p3t03 (id, label) VALUES (1, 'orig_1'), (2, 'orig_2')")
+        )
+
+        repairer = RepairLogger(session=db_session, executed_by="pytest")
+        with repairer.batch(notes="atomic rollback") as bid:
+            repairer.apply_repair(
+                batch_id=bid,
+                schema_name="staging",
+                table_name="_test_atomic_p3t03",
+                record_pk=1,
+                column_name="label",
+                new_value="new_1",
+                rule_id="R1",
+                reason="first",
+            )
+            repairer.apply_repair(
+                batch_id=bid,
+                schema_name="staging",
+                table_name="_test_atomic_p3t03",
+                record_pk=2,
+                column_name="label",
+                new_value="new_2",
+                rule_id="R2",
+                reason="second",
+            )
+
+        # Cannot append to COMPLETED batch
+        with pytest.raises(RuntimeError, match="COMPLETED"):
+            repairer.apply_repair(
+                batch_id=bid,
+                schema_name="staging",
+                table_name="_test_atomic_p3t03",
+                record_pk=1,
+                column_name="label",
+                new_value="late",
+                rule_id="R3",
+                reason="late",
+            )
+
+        # Delete row 1 so rollback fails on the 2nd reversed entry; savepoint must undo 1st revert too
+        db_session.execute(text("DELETE FROM staging._test_atomic_p3t03 WHERE id = 1"))
+        with pytest.raises(LookupError, match="Rollback target row missing"):
+            repairer.rollback_batch(bid)
+
+        row2 = db_session.execute(
+            text("SELECT label FROM staging._test_atomic_p3t03 WHERE id = 2")
+        ).mappings().one()
+        assert row2["label"] == "new_2"
+        unreverted = db_session.execute(
+            text("SELECT COUNT(*) FROM dq_audit.repair_log WHERE batch_id = :bid AND rolled_back = FALSE"),
+            {"bid": bid},
+        ).scalar()
+        assert unreverted == 2

@@ -35,7 +35,7 @@ from db.queries import validate_schema_name
 
 logger = get_logger(__name__)
 
-IMMUTABLE_SCHEMAS: frozenset[str] = frozenset({"raw"})
+IMMUTABLE_SCHEMAS: frozenset[str] = frozenset({"raw", "dq_audit"})
 BatchStatus = Literal["RUNNING", "COMPLETED", "FAILED", "ROLLED_BACK"]
 RepairTier = Literal["Tier 1 Auto", "Tier 2 AI-Assist", "Tier 3 Human"]
 
@@ -295,7 +295,7 @@ class RepairLogger:
                     "UPDATE dq_audit.repair_batches "
                     "SET status = :status, completed_at = NOW(), "
                     "    notes = COALESCE(:notes, notes) "
-                    "WHERE batch_id = :batch_id"
+                    "WHERE batch_id = :batch_id AND status = 'RUNNING'"
                 ),
                 {"batch_id": batch_id, "status": status, "notes": notes},
             )
@@ -355,6 +355,17 @@ class RepairLogger:
         q_pk = quote_ident(pk_column)
 
         with self._session_scope() as session, session.begin_nested():
+            batch_row = session.execute(
+                text("SELECT status FROM dq_audit.repair_batches WHERE batch_id = :bid FOR UPDATE"),
+                {"bid": batch_id},
+            ).mappings().first()
+            if batch_row is None:
+                raise LookupError(f"Repair batch not found: {batch_id!r}")
+            if batch_row["status"] != "RUNNING":
+                raise RuntimeError(
+                    f"Cannot apply repair to batch {batch_id!r} with status {batch_row['status']!r}."
+                )
+
             row = session.execute(
                 text(
                     f"SELECT {q_col} AS cur_val FROM {q_schema}.{q_table} "
@@ -369,10 +380,15 @@ class RepairLogger:
             old_val = row["cur_val"]
             encoded_old = _encode_audit_value(old_val)
 
-            session.execute(
+            upd = session.execute(
                 text(f"UPDATE {q_schema}.{q_table} SET {q_col} = :new_val WHERE {q_pk} = :pk"),
                 {"new_val": new_value, "pk": record_pk},
             )
+            if upd.rowcount != 1:
+                raise LookupError(
+                    f"Expected 1 row updated for {safe_schema}.{table_name}({pk_column}={record_pk!r}), "
+                    f"got {upd.rowcount}"
+                )
 
             inserted = session.execute(
                 text(
@@ -483,14 +499,17 @@ class RepairLogger:
             session.execute(
                 text(
                     "INSERT INTO dq_audit.ai_suggestions "
-                    "(batch_id, prompt_hash, input_summary, suggestion_json, validator_result, status, reviewed_by) "
+                    "(batch_id, prompt_hash, input_summary, suggestion_json, validator_result, status, "
+                    " reviewed_by, reviewed_at) "
                     "VALUES (:batch_id, :prompt_hash, :input_summary, CAST(:suggestion_json AS jsonb), "
-                    "        :validator_result, :status, :reviewed_by) "
+                    "        :validator_result, :status, :reviewed_by, "
+                    "        CASE WHEN :reviewed_by IS NOT NULL THEN NOW() ELSE NULL END) "
                     "ON CONFLICT (prompt_hash) DO UPDATE SET "
                     "  suggestion_json = EXCLUDED.suggestion_json, "
                     "  validator_result = EXCLUDED.validator_result, "
                     "  status = EXCLUDED.status, "
-                    "  reviewed_by = COALESCE(EXCLUDED.reviewed_by, dq_audit.ai_suggestions.reviewed_by)"
+                    "  reviewed_by = EXCLUDED.reviewed_by, "
+                    "  reviewed_at = EXCLUDED.reviewed_at"
                 ),
                 {
                     "batch_id": batch_id,
@@ -510,14 +529,23 @@ class RepairLogger:
         restore `old_value`, and mark the batch `ROLLED_BACK`.
         """
         reverted = 0
-        with self._session_scope() as session:
+        with self._session_scope() as session, session.begin_nested():
+            batch_row = session.execute(
+                text("SELECT status FROM dq_audit.repair_batches WHERE batch_id = :bid FOR UPDATE"),
+                {"bid": batch_id},
+            ).mappings().first()
+            if batch_row is None:
+                raise LookupError(f"Repair batch not found: {batch_id!r}")
+            if batch_row["status"] == "ROLLED_BACK":
+                return RollbackSummary(batch_id=batch_id, reverted_count=0)
+
             entries = (
                 session.execute(
                     text(
                         "SELECT id, schema_name, table_name, pk_column, record_pk, column_name, old_value "
                         "FROM dq_audit.repair_log "
                         "WHERE batch_id = :batch_id AND rolled_back = FALSE "
-                        "ORDER BY id DESC"
+                        "ORDER BY id DESC FOR UPDATE"
                     ),
                     {"batch_id": batch_id},
                 )
