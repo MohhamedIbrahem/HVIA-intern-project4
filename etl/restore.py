@@ -922,19 +922,28 @@ def verify_restore(*, db: str | None = None) -> dict:
         WHERE p.def IS DISTINCT FROM r.def
     ), '');
 
+    -- Public serial defaults are unqualified (resolved via search_path) while
+    -- raw defaults are explicitly qualified with raw.*. Normalize the public
+    -- side to raw.<seq> and leave raw untouched, so a raw default that still
+    -- points at a public (or unqualified) sequence is reported as a mismatch.
     SELECT 'DEFAULT_DEF_MISMATCH=' || COALESCE((
         SELECT string_agg(COALESCE(p.k, r.k), ',')
         FROM (
             SELECT
                 table_name || '.' || column_name AS k,
-                regexp_replace(COALESCE(column_default, ''), '"?(?:public|raw)"?\\.', '', 'g') AS def
+                regexp_replace(
+                    COALESCE(column_default, ''),
+                    'nextval\\(''((?:public|raw)\\.)?([^'']+)''::regclass\\)',
+                    'nextval(''raw.\\2''::regclass)',
+                    'g'
+                ) AS def
             FROM information_schema.columns
             WHERE table_schema = 'public'
         ) p
         FULL OUTER JOIN (
             SELECT
                 table_name || '.' || column_name AS k,
-                regexp_replace(COALESCE(column_default, ''), '"?(?:public|raw)"?\\.', '', 'g') AS def
+                COALESCE(column_default, '') AS def
             FROM information_schema.columns
             WHERE table_schema = 'raw'
         ) r USING (k)

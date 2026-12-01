@@ -837,7 +837,11 @@ def _scan_altered_treasury_movements(
             SELECT entity_type, action, entity_id
             FROM {quote_ident(schema)}.{quote_ident('audit_logs')}
             WHERE entity_type = ANY(:entities)
-              AND (action LIKE '%_updated' OR action LIKE '%_deleted' OR action LIKE '%_cancelled')
+              AND (
+                    action LIKE '%!_updated' ESCAPE '!'
+                 OR action LIKE '%!_deleted' ESCAPE '!'
+                 OR action LIKE '%!_cancelled' ESCAPE '!'
+              )
             ORDER BY entity_type, action, id
             """
         ),
