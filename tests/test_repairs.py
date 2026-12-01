@@ -1,0 +1,326 @@
+# tests/test_repairs.py
+"""
+Tests for P3-T04: Deterministic Tier-1 & AI-Assisted Tier-2 Repairs (`raw` -> `staging`).
+
+Unit tests:
+- Arabic text NFC/control-char/presentation-form/whitespace cleaning
+- Phone normalization (valid -> 01xxxxxxxxx; junk -> NULL + issue_code)
+- Top deterministic catalog candidate extraction
+- Immutability guard blocks `target_schema="raw"` with `PermissionError`
+
+Integration tests (`-m integration`, savepoint-isolated `db_session`):
+- Full live `raw` -> `staging` clone + Tier-1 + AI-offline graceful Tier-3 flagging:
+  - `COUNT(*)` in every `staging` table == `COUNT(*)` in corresponding `raw` table
+  - `SUM(unit_sale_price * quantity)` and `SUM(total)` identical between `staging` and `raw`
+  - All Tier-1 Arabic, phone, and `name_normalized` rules applied & logged
+- Controlled synthetic -> `staging` with mocked `AIAdvisor`:
+  - Payment method canonicalization (`"فودافون كاش"` -> `"wallet"`), Arabic cleaning, phone fixes
+  - AI product cluster adjudication (`_canonical_product_name`) + `dq_audit.ai_suggestions` trail
+  - AI manual-to-catalog matching preserving historical `unit_sale_price` & `total`
+  - Duplicate customer flagging (`_is_duplicate_suspect=TRUE`) with zero merges/deletes
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from unittest.mock import MagicMock
+
+import pytest
+from sqlalchemy import text
+
+from ai.advisor import AIAdvisor
+from ai.client import OllamaClient
+from data_quality.transform_rules import (
+    _top_catalog_candidates,
+    clean_arabic_text_tier1,
+    normalize_phone_tier1,
+    run_repairs,
+)
+
+
+# ---------------------------------------------------------------------------
+# Unit Tests
+# ---------------------------------------------------------------------------
+class TestTransformHelpersUnit:
+    """Pure Tier-1 Arabic, phone, candidate, and immutability helper tests."""
+
+    def test_clean_arabic_text_tier1_strips_controls_and_presentation_forms(self):
+        dirty = "  \u200bعرض   \ufecb\ufeae\ufebe\u00a06  قطع\nجديد  "
+        cleaned = clean_arabic_text_tier1(dirty, multiline_allowed=False)
+        assert "\u200b" not in cleaned
+        assert "\n" not in cleaned
+        assert "  " not in cleaned
+        assert cleaned == "عرض عرض 6 قطع جديد"
+
+        multiline = "سطر أول  \nسطر  ثاني"
+        assert clean_arabic_text_tier1(multiline, multiline_allowed=True) == "سطر أول\nسطر ثاني"
+
+    def test_normalize_phone_tier1_valid_and_invalid(self):
+        assert normalize_phone_tier1("+20 100 123 4567") == ("01001234567", True, None)
+        assert normalize_phone_tier1("٠١٠١٢٣٤٥٦٧٨") == ("01012345678", True, None)
+        assert normalize_phone_tier1("012-8471-9350") == ("01284719350", True, None)
+
+        val, ok, code = normalize_phone_tier1("N/A")
+        assert val is None and ok is False and code == "PLACEHOLDER_STRING"
+
+        val2, ok2, code2 = normalize_phone_tier1("01000000000")
+        assert val2 is None and ok2 is False and code2 == "REPEATED_OR_TEST_DIGITS"
+
+        val3, ok3, code3 = normalize_phone_tier1(None)
+        assert val3 is None and ok3 is False and code3 == "EMPTY_OR_NULL"
+
+    def test_top_catalog_candidates_ranks_closest_match(self):
+        catalog = [
+            (1, "ببرونة زجاج 150 مل", "ببرونة زجاج 150 مل"),
+            (2, "عرض 6 قطع", "عرض 6 قطع"),
+            (3, "كوفرتة قطن مواليد", "كوفرتة قطن مواليد"),
+        ]
+        cands, mapping = _top_catalog_candidates("عرض ال ٦ قطع", catalog, limit=2)
+        assert cands[0] == "عرض 6 قطع"
+        assert mapping["عرض 6 قطع"] == 2
+
+    def test_run_repairs_blocks_raw_target_schema(self):
+        with pytest.raises(PermissionError, match="immutable|read-only"):
+            run_repairs(target_schema="raw")
+
+
+# ---------------------------------------------------------------------------
+# Integration Tests (Savepoint-Isolated PostgreSQL `db_session`)
+# ---------------------------------------------------------------------------
+@pytest.mark.integration
+class TestRepairsIntegration:
+    """PostgreSQL integration tests for P3-T04 Tier-1 & Tier-2 repairs."""
+
+    def test_live_raw_to_staging_parity_and_ai_offline_resilience(self, db_session):
+        """
+        Clone all 42 `raw` tables to `staging`, apply Tier-1 repairs, simulate
+        Ollama offline -> Tier-3 review flags, verify 100% row & financial parity.
+        """
+        mock_client = MagicMock(spec=OllamaClient)
+        mock_client.is_available.return_value = False
+        offline_advisor = AIAdvisor(client=mock_client)
+
+        report = run_repairs(
+            session=db_session,
+            source_schema="raw",
+            target_schema="staging",
+            advisor=offline_advisor,
+            executed_by="pytest_offline",
+        )
+
+        assert report.tables_cloned == 42
+        assert report.ai_offline_fallback is True
+        assert report.category_inference_skipped_reason == "no_approved_taxonomy"
+        assert report.tier3_flagged_unresolved > 0
+        assert report.parity is not None
+        assert report.parity.tables_checked == 42
+        assert report.parity.row_count_mismatches == {}
+        assert report.parity.raw_line_total_sum == report.parity.staging_line_total_sum
+        assert report.parity.raw_invoice_total_sum == report.parity.staging_invoice_total_sum
+        assert report.parity.all_parity_ok is True
+
+        # Check `name_normalized` & `_phone_valid` populated in staging
+        null_norm = db_session.execute(
+            text("SELECT COUNT(*) FROM staging.customers WHERE name IS NOT NULL AND name_normalized IS NULL")
+        ).scalar_one()
+        assert null_norm == 0
+
+        checked_phones = db_session.execute(
+            text("SELECT COUNT(*) FROM staging.customers WHERE _phone_valid IS NOT NULL")
+        ).scalar_one()
+        assert checked_phones == 335
+
+        # Duplicate customer suspects flagged without merging/deleting any customer
+        stg_cust_cnt = db_session.execute(text("SELECT COUNT(*) FROM staging.customers")).scalar_one()
+        assert stg_cust_cnt == 335
+
+        # Re-verify Tier-1 rules pass cleanly on staging
+        for tbl_name, col_name in (("customers", "name"), ("products", "name")):
+            vals = db_session.execute(
+                text(f"SELECT {col_name} FROM staging.{tbl_name} WHERE {col_name} IS NOT NULL")
+            ).scalars().all()
+            assert all(clean_arabic_text_tier1(v) == v for v in vals)
+
+        non_null_invalid_phones = db_session.execute(
+            text(
+                "SELECT COUNT(*) FROM staging.customers "
+                "WHERE phone IS NOT NULL AND _phone_valid = FALSE"
+            )
+        ).scalar_one()
+        assert non_null_invalid_phones == 0
+
+        bad_methods = db_session.execute(
+            text(
+                "SELECT COUNT(*) FROM staging.payments "
+                "WHERE method NOT IN ('cash', 'instapay', 'wallet', 'cod', 'bank_transfer')"
+            )
+        ).scalar_one()
+        assert bad_methods == 0
+
+        # Repair batch recorded COMPLETED
+        batch_status = db_session.execute(
+            text("SELECT status FROM dq_audit.repair_batches WHERE batch_id = :bid"),
+            {"bid": report.batch_id},
+        ).scalar_one()
+        assert batch_status == "COMPLETED"
+
+    def test_synthetic_tier1_and_mocked_ai_tier2_repairs_with_audit_trail(self, db_session):
+        """
+        Build a miniature dirty source schema (`analytics`) -> `staging`, run Tier-1
+        + mocked AI Tier-2 + taxonomy-gated category inference, verify every repair
+        and `dq_audit.ai_suggestions` record while keeping historical prices intact.
+        """
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.customers ("
+                "id integer PRIMARY KEY, name varchar(120), phone varchar(64), "
+                "created_at timestamptz, updated_at timestamptz)"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.customers VALUES "
+                "(1, '  أحمد\u200b علي  ', '+20 100 123 4567', NOW(), NOW()),"
+                "(2, 'احمد علي', 'N/A', NOW(), NOW() - interval '1 day')"
+            )
+        )
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.products ("
+                "id integer PRIMARY KEY, name varchar(120), category_id integer, "
+                "sale_price numeric(12,2), cost_price numeric(12,2))"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.products VALUES "
+                "(10, 'عرض ال ٦ قطع', NULL, 250.00, 150.00),"
+                "(11, 'عرض ست قطع', NULL, 250.00, 150.00)"
+            )
+        )
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.invoices ("
+                "id integer PRIMARY KEY, total numeric(12,2), shipping_receiver_phone varchar(64))"
+            )
+        )
+        db_session.execute(text("INSERT INTO analytics.invoices VALUES (100, 200.00, '01112345678')"))
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.invoice_items ("
+                "id integer PRIMARY KEY, invoice_id integer, product_id integer, "
+                "product_name varchar(120), manual_product boolean, "
+                "quantity numeric(12,2), unit_sale_price numeric(12,2), unit_cost_price numeric(12,2))"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.invoice_items VALUES "
+                "(1000, 100, NULL, 'عرض ست قطع خاص', TRUE, 2.00, 100.00, 60.00)"
+            )
+        )
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.manual_product_suggestions ("
+                "id integer PRIMARY KEY, name varchar(120))"
+            )
+        )
+        db_session.execute(text("INSERT INTO analytics.manual_product_suggestions VALUES (50, 'عرض ال ٦ قطع')"))
+        db_session.execute(
+            text("CREATE TABLE analytics.payments (id integer PRIMARY KEY, method varchar(64))")
+        )
+        db_session.execute(text("INSERT INTO analytics.payments VALUES (1, 'فودافون كاش'), (2, 'cash')"))
+
+        # Mock local Ollama responses for Tier-2
+        mock_client = MagicMock(spec=OllamaClient)
+        mock_client.is_available.return_value = True
+
+        def _fake_generate(prompt: str, **kwargs):
+            if "Group these Arabic product names" in prompt:
+                return {
+                    "groups": [
+                        {
+                            "canonical": "عرض ال ٦ قطع",
+                            "members": ["عرض ال ٦ قطع", "عرض ست قطع"],
+                            "confidence": 0.95,
+                        }
+                    ]
+                }
+            if "Manual entry:" in prompt:
+                # Prompts receive catalog candidate list; pick first candidate
+                if '"عرض ال ٦ قطع"' in prompt:
+                    return {"matched_candidate": "عرض ال ٦ قطع", "confidence": 0.92}
+                return {"matched_candidate": "عرض ست قطع", "confidence": 0.9}
+            if "Approved taxonomy" in prompt:
+                return {"category": "أطقم هدايا", "confidence": 0.9}
+            return None
+
+        mock_client.generate_json.side_effect = _fake_generate
+        advisor = AIAdvisor(client=mock_client)
+
+        rep = run_repairs(
+            session=db_session,
+            source_schema="analytics",
+            target_schema="staging",
+            advisor=advisor,
+            approved_taxonomy=["أطقم هدايا", "رضاعة"],
+            executed_by="pytest_ai",
+        )
+
+        assert rep.tables_cloned == 6
+        assert rep.tier1_arabic_repairs == 1  # trimmed zero-width from customer#1
+        assert rep.tier1_payment_repairs == 1  # 'فودافون كاش' -> 'wallet'
+        assert rep.tier1_phone_repairs == 1  # '+20 100 123 4567' -> '01001234567'
+        assert rep.tier1_phone_nulled == 1  # 'N/A' -> NULL
+        assert rep.tier1_temporal_flagged == 1  # customer#2 updated_at < created_at
+        assert rep.tier2_product_clusters_resolved == 1
+        assert rep.tier2_manual_matches_applied == 2  # 1 manual_product_suggestions + 1 invoice_item
+        assert rep.tier2_duplicate_customers_flagged == 2  # customers 1 & 2 flagged, NOT merged
+        assert rep.tier2_categories_inferred == 2
+        assert rep.parity is not None and rep.parity.all_parity_ok is True
+
+        # Verify Tier-1 outputs in staging
+        c1 = db_session.execute(
+            text("SELECT name, phone, _phone_valid, _is_duplicate_suspect FROM staging.customers WHERE id = 1")
+        ).mappings().one()
+        assert c1["name"] == "أحمد علي"
+        assert c1["phone"] == "01001234567"
+        assert c1["_phone_valid"] is True
+        assert c1["_is_duplicate_suspect"] is True
+
+        c2 = db_session.execute(
+            text("SELECT phone, _phone_valid, _dq_status, _is_duplicate_suspect FROM staging.customers WHERE id = 2")
+        ).mappings().one()
+        assert c2["phone"] is None
+        assert c2["_phone_valid"] is False
+        assert c2["_dq_status"] == "TIER3_REVIEW"
+        assert c2["_is_duplicate_suspect"] is True
+
+        p1 = db_session.execute(text("SELECT method FROM staging.payments WHERE id = 1")).scalar_one()
+        assert p1 == "wallet"
+
+        # Verify historical invoice_item prices untouched while _matched_product_id populated
+        ii = db_session.execute(
+            text(
+                "SELECT unit_sale_price, quantity, _matched_product_id, _matched_product_name "
+                "FROM staging.invoice_items WHERE id = 1000"
+            )
+        ).mappings().one()
+        assert ii["unit_sale_price"] == Decimal("100.00")
+        assert ii["quantity"] == Decimal("2.00")
+        assert ii["_matched_product_id"] == 10
+        assert ii["_matched_product_name"] == "عرض ال ٦ قطع"
+
+        # Verify dq_audit.repair_log and dq_audit.ai_suggestions populated
+        log_cnt = db_session.execute(
+            text("SELECT COUNT(*) FROM dq_audit.repair_log WHERE batch_id = :bid"),
+            {"bid": rep.batch_id},
+        ).scalar_one()
+        assert log_cnt >= 9
+
+        ai_cnt = db_session.execute(
+            text("SELECT COUNT(*) FROM dq_audit.ai_suggestions WHERE batch_id = :bid"),
+            {"bid": rep.batch_id},
+        ).scalar_one()
+        assert ai_cnt >= 2
