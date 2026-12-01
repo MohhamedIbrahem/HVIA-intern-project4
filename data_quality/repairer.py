@@ -536,6 +536,7 @@ class RepairLogger:
         """
         Revert all non-rolled-back repairs in `batch_id` in reverse order (`id DESC`),
         restore `old_value`, and mark the batch `ROLLED_BACK`.
+        If a restoration fails, undo the rollback's changes within a savepoint.
         """
         reverted = 0
         with self._session_scope() as session, session.begin_nested():

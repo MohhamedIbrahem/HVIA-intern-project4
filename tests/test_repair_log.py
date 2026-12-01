@@ -365,18 +365,21 @@ class TestRepairLogIntegration:
 
         # Delete row 1 so rollback fails on the 2nd reversed entry; savepoint must undo 1st revert too
         db_session.execute(text("DELETE FROM staging._test_atomic_p3t03 WHERE id = 1"))
-        with pytest.raises(LookupError, match="Rollback target row missing"):
+        with pytest.raises(LookupError, match="Rollback target row missing.*rowcount=0"):
             repairer.rollback_batch(bid)
 
-        row2 = db_session.execute(
-            text("SELECT label FROM staging._test_atomic_p3t03 WHERE id = 2")
-        ).mappings().one()
-        assert row2["label"] == "new_2"
+        assert db_session.execute(
+            text("SELECT id, label FROM staging._test_atomic_p3t03 ORDER BY id")
+        ).all() == [(2, "new_2")]
         unreverted = db_session.execute(
             text("SELECT COUNT(*) FROM dq_audit.repair_log WHERE batch_id = :bid AND rolled_back = FALSE"),
             {"bid": bid},
         ).scalar()
         assert unreverted == 2
+        assert db_session.execute(
+            text("SELECT status FROM dq_audit.repair_batches WHERE batch_id = :bid"),
+            {"bid": bid},
+        ).scalar_one() == "COMPLETED"
 
     def test_failure_recording_error_preserves_original_and_caller_transaction(self, db_session):
         ensure_dq_audit_schema(db_session)
