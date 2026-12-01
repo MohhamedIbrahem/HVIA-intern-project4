@@ -52,6 +52,9 @@ _DETERMINISTIC_PAYMENT_MAP: dict[str, str] = {
     "wallet": "wallet",
     "vodafone cash": "wallet",
     "فودافون كاش": "wallet",
+    "اورانج كاش": "wallet",
+    "أورانج كاش": "wallet",
+    "اتصالات كاش": "wallet",
     "محفظة": "wallet",
     "cod": "cod",
     "الدفع عند الاستلام": "cod",
@@ -153,6 +156,14 @@ def compute_cluster_hash(items: Sequence[str]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def compute_catalog_match_hash(manual_text: str, catalog_candidates: Sequence[str]) -> str:
+    """Compute a role-preserving SHA-256 cache key for manual-to-catalog matching."""
+    m_norm = normalize_arabic_for_matching(manual_text)
+    c_norm = sorted({normalize_arabic_for_matching(c) for c in catalog_candidates if c is not None})
+    payload = json.dumps({"manual": m_norm, "candidates": c_norm}, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 class SuggestionCache(Protocol):
     """Cache interface keyed by normalized cluster SHA-256 hash."""
 
@@ -228,6 +239,10 @@ def validate_cluster_adjudication(
 
         validated.append(parsed)
 
+    if seen_members != input_set:
+        missing = sorted(input_set - seen_members)
+        return False, [], f"incomplete_cluster_coverage:{missing}"
+
     return True, validated, None
 
 
@@ -283,8 +298,12 @@ def validate_manual_catalog_match(
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
 ) -> tuple[bool, str | None, float, str | None]:
     """Validate that `matched_candidate` is None or identically in `catalog_candidates`."""
-    cand = raw_json.get("matched_candidate")
-    conf_raw = raw_json.get("confidence", 0.0)
+    if "matched_candidate" not in raw_json or "confidence" not in raw_json:
+        return False, None, 0.0, "missing_required_fields"
+    cand = raw_json["matched_candidate"]
+    conf_raw = raw_json["confidence"]
+    if isinstance(conf_raw, bool):
+        return False, None, 0.0, "invalid_confidence"
     try:
         conf = float(conf_raw)
     except (TypeError, ValueError):
@@ -346,7 +365,16 @@ def deterministic_payment_fallback(raw_method: str) -> str | None:
         return _DETERMINISTIC_PAYMENT_MAP[norm]
     if "insta" in norm or "انستا" in norm:
         return "instapay"
-    if "vodafone" in norm or "فودافون" in norm or "wallet" in norm or "محفظ" in norm:
+    if (
+        "vodafone" in norm
+        or "فودافون" in norm
+        or "orange" in norm
+        or "اورانج" in norm
+        or "اتصالات" in norm
+        or "etisalat" in norm
+        or "wallet" in norm
+        or "محفظ" in norm
+    ):
         return "wallet"
     if "كاش" in norm or "cash" in norm:
         return "cash"
@@ -583,7 +611,7 @@ class AIAdvisor:
         sanitized_cands = sanitize_prompt_inputs(
             catalog_candidates, customer_names=customer_names, addresses=addresses
         )
-        cluster_hash = compute_cluster_hash([sanitized_manual, *sanitized_cands])
+        cluster_hash = compute_catalog_match_hash(sanitized_manual, sanitized_cands)
 
         cached = self.cache.get(cluster_hash)
         if cached is not None and "matched_candidate" in cached:

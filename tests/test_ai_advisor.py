@@ -189,6 +189,31 @@ class TestStrictValidators:
         assert ok is False
         assert reason and reason.startswith("invented_catalog_candidate:")
 
+    def test_rejects_incomplete_cluster_coverage(self):
+        ok, _, reason = validate_cluster_adjudication(
+            {"groups": [{"canonical": "A", "members": ["A"], "confidence": 0.95}]},
+            ["A", "B"],
+        )
+        assert ok is False
+        assert reason and reason.startswith("incomplete_cluster_coverage:")
+
+    def test_rejects_missing_catalog_match_fields_but_allows_explicit_null(self):
+        ok_missing, _, _, reason_missing = validate_manual_catalog_match(
+            {},
+            catalog_candidates=["A", "B"],
+        )
+        assert ok_missing is False
+        assert reason_missing == "missing_required_fields"
+
+        ok_null, cand, conf, reason_null = validate_manual_catalog_match(
+            {"matched_candidate": None, "confidence": 0.9},
+            catalog_candidates=["A", "B"],
+        )
+        assert ok_null is True
+        assert cand is None
+        assert conf == 0.9
+        assert reason_null is None
+
 
 # ---------------------------------------------------------------------------
 # Unit Tests — Retry, Fallback, Caching & Taxonomy Gate
@@ -270,8 +295,23 @@ class TestAdvisorPipeline:
         mock_client.generate_json.return_value = None
         advisor = AIAdvisor(client=mock_client)
         assert advisor.normalize_payment_method("فودافون كاش").canonical_method == "wallet"
+        assert advisor.normalize_payment_method("اورانج كاش").canonical_method == "wallet"
+        assert advisor.normalize_payment_method("اتصالات كاش").canonical_method == "wallet"
         assert advisor.normalize_payment_method("انستا باي").canonical_method == "instapay"
         assert advisor.normalize_payment_method("كاش").canonical_method == "cash"
+
+    def test_catalog_cache_key_preserves_manual_vs_candidate_roles(self):
+        mock_client = MagicMock(spec=OllamaClient)
+        mock_client.generate_json.side_effect = [
+            {"matched_candidate": "قميص", "confidence": 0.95},
+            {"matched_candidate": "بنطلون", "confidence": 0.95},
+        ]
+        advisor = AIAdvisor(client=mock_client)
+        r1 = advisor.match_manual_to_catalog("قميص", ["قميص", "بنطلون"])
+        r2 = advisor.match_manual_to_catalog("بنطلون", ["قميص", "بنطلون"])
+        assert r1.matched_candidate == "قميص"
+        assert r2.matched_candidate == "بنطلون"
+        assert mock_client.generate_json.call_count == 2
 
 
 # ---------------------------------------------------------------------------
