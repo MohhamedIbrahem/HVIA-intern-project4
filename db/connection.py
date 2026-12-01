@@ -384,10 +384,25 @@ def wait_for_db(
 # ---------------------------------------------------------------------------
 # Cleanup
 # ---------------------------------------------------------------------------
+_pending_dispose_tasks: set[asyncio.Task[None]] = set()
+
+
+def _log_dispose_task_result(task: asyncio.Task[None]) -> None:
+    """Surface async-disposal failures instead of losing them to a fire-and-forget task."""
+    _pending_dispose_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:  # pragma: no cover - defensive logging path
+        logger.warning("Async engine disposal failed: %s", exc)
+
+
 def _dispose_async_engine_sync(loop: asyncio.AbstractEventLoop | None, engine: AsyncEngine) -> None:
     """Dispose an AsyncEngine safely regardless of caller event-loop state."""
     if loop is not None and loop.is_running():
-        loop.create_task(engine.dispose())
+        task = loop.create_task(engine.dispose())
+        _pending_dispose_tasks.add(task)
+        task.add_done_callback(_log_dispose_task_result)
         return
     try:
         engine.sync_engine.dispose()
@@ -397,6 +412,7 @@ def _dispose_async_engine_sync(loop: asyncio.AbstractEventLoop | None, engine: A
 
 async def async_dispose_engines() -> None:
     """Await clean disposal of async engines bound to the current running loop."""
+    global _fallback_async_engine, _fallback_app_async_engine
     loop = _current_running_loop()
     if loop is not None:
         if loop in _async_engines:
@@ -406,6 +422,24 @@ async def async_dispose_engines() -> None:
             await _app_async_engines.pop(loop).dispose()
             logger.info("App async engine disposed cleanly")
         _async_semaphores.pop(loop, None)
+
+    if _fallback_async_engine is not None:
+        try:
+            await _fallback_async_engine.dispose()
+            logger.info("Fallback async engine disposed cleanly")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Fallback async engine disposal failed: %s", e)
+        finally:
+            _fallback_async_engine = None
+
+    if _fallback_app_async_engine is not None:
+        try:
+            await _fallback_app_async_engine.dispose()
+            logger.info("Fallback app async engine disposed cleanly")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Fallback app async engine disposal failed: %s", e)
+        finally:
+            _fallback_app_async_engine = None
 
 
 def dispose_engines() -> None:

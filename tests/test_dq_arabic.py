@@ -119,6 +119,20 @@ class TestArabicTextUnit:
             # Non-PII summary must never embed the raw sample string
             assert sample not in iss.diagnostic_summary
 
+    @pytest.mark.parametrize(
+        "genuine_final_ha",
+        ["عبدالله", "إنه", "أنه", "لكنه", "لأنه", "اسمه", "رقمه", "تنبيه", "توجيه"],
+    )
+    def test_genuine_final_ha_words_not_flagged_as_ta_marbuta(
+        self, genuine_final_ha: str
+    ):
+        codes = {i.issue_code for i in analyze_arabic_text(genuine_final_ha)}
+        assert "TA_MARBUTA_HA_CONFUSION" not in codes
+
+    def test_ta_marbuta_confusion_still_flagged_for_misspelled_word(self):
+        codes = {i.issue_code for i in analyze_arabic_text("شركه النيل")}
+        assert "TA_MARBUTA_HA_CONFUSION" in codes
+
     def test_detects_numeral_variants_and_cross_row_inconsistencies(self):
         # Single-value numeral checks
         eastern = {i.issue_code for i in analyze_arabic_text("كيلو ٦")}

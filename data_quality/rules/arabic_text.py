@@ -85,12 +85,19 @@ _MULTILINE_OK_COLUMNS = frozenset(
     {"content", "message", "notes", "note", "running_summary", "description", "address"}
 )
 
-# Genuine Arabic words/pronouns legitimately ending in Ha (not Ta-Marbuta confusion)
+# Genuine Arabic words/pronouns legitimately ending in Ha (not Ta-Marbuta confusion).
+# This allowlist is a heuristic: ta-marbuta -> ha confusion is inherently ambiguous with
+# the possessive pronoun suffix `ـه`, so only unambiguous stems are listed here.
 _GENUINE_FINAL_HA_WORDS = frozenset(
     {
+        # Divine names and honorifics
         "الله",
         "لله",
         "بالله",
+        "عبدالله",
+        "عبدالاله",
+        "عبدالإله",
+        # Demonstratives, prepositions and pronouns with attached Ha
         "هذه",
         "عليه",
         "اليه",
@@ -102,6 +109,13 @@ _GENUINE_FINAL_HA_WORDS = frozenset(
         "فيه",
         "له",
         "به",
+        "إنه",
+        "أنه",
+        "لكنه",
+        "كأنه",
+        "لأنه",
+        "لعله",
+        # Common nouns/adjectives and verbal nouns genuinely ending in Ha
         "وجه",
         "اتجاه",
         "شبه",
@@ -111,6 +125,20 @@ _GENUINE_FINAL_HA_WORDS = frozenset(
         "انتباه",
         "مكروه",
         "رفاه",
+        "سفيه",
+        "فقيه",
+        "نبيه",
+        "وجيه",
+        "تنبيه",
+        "توجيه",
+        "ترفيه",
+        "تمويه",
+        # Possessives of unambiguously masculine nouns (no common ta-marbuta counterpart)
+        "اسمه",
+        "رقمه",
+        "تاريخه",
+        "عنوانه",
+        "هاتفه",
     }
 )
 
