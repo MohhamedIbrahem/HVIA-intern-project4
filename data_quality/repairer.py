@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -313,7 +313,16 @@ class RepairLogger:
             else:
                 yield bid
         except Exception:
-            self.complete_batch(bid, status="FAILED")
+            try:
+                # A failed status write must not abort the caller's transaction.
+                with (
+                    self._external_session.begin_nested()
+                    if self._external_session is not None
+                    else nullcontext()
+                ):
+                    self.complete_batch(bid, status="FAILED")
+            except Exception:
+                logger.exception("Could not record failed repair batch: batch_id=%s", bid)
             raise
         else:
             self.complete_batch(bid, status="COMPLETED")

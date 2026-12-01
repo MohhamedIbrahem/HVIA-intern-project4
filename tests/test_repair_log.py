@@ -377,3 +377,31 @@ class TestRepairLogIntegration:
             {"bid": bid},
         ).scalar()
         assert unreverted == 2
+
+    def test_failure_recording_error_preserves_original_and_caller_transaction(self, db_session):
+        ensure_dq_audit_schema(db_session)
+        db_session.execute(
+            text(
+                "ALTER TABLE dq_audit.repair_batches "
+                "ADD CONSTRAINT reject_failed_status CHECK (status <> 'FAILED')"
+            )
+        )
+        repairer = RepairLogger(session=db_session, executed_by="pytest")
+
+        with (
+            pytest.raises(IntegrityError, match="original_batch_error"),
+            repairer.batch() as bid,
+        ):
+            db_session.execute(
+                text(
+                    "CREATE TEMP TABLE _test_batch_failure "
+                    "(value integer CONSTRAINT original_batch_error CHECK (value > 0))"
+                )
+            )
+            db_session.execute(text("INSERT INTO _test_batch_failure VALUES (0)"))
+
+        status = db_session.execute(
+            text("SELECT status FROM dq_audit.repair_batches WHERE batch_id = :bid"),
+            {"bid": bid},
+        ).scalar_one()
+        assert status == "RUNNING"
