@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -100,6 +102,26 @@ def validate_local_model(model: str) -> str:
 # ---------------------------------------------------------------------------
 # Internal Helpers
 # ---------------------------------------------------------------------------
+_KEEP_ALIVE_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*$", re.IGNORECASE)
+
+
+def _parse_keep_alive_seconds(keep_alive: str) -> float | None:
+    """Parse Ollama `keep_alive` duration (e.g. '10m', '30s', '-1') into seconds."""
+    m = _KEEP_ALIVE_RE.match(keep_alive)
+    if not m:
+        return None
+    val = float(m.group(1))
+    if not math.isfinite(val):
+        return None
+    if val < 0:
+        return float("inf")
+    unit = (m.group(2) or "s").lower()
+    scale = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}.get(unit)
+    if scale is None:
+        return None
+    return val * scale
+
+
 def _build_timeout(connect_timeout: float, read_timeout: float) -> httpx.Timeout:
     return httpx.Timeout(
         connect=connect_timeout,
@@ -193,12 +215,40 @@ class OllamaClient:
         self.keep_alive: str = keep_alive
         self._sync_transport = sync_transport
         self._async_transport = async_transport
-        self._warmed_up: bool = False
+        self._warm_until: dict[str, float] = {}
+
+    def _is_model_warm(self, model: str) -> bool:
+        deadline = self._warm_until.get(model)
+        if deadline is None:
+            return False
+        if math.isinf(deadline):
+            return True
+        if time.monotonic() < deadline:
+            return True
+        self._warm_until.pop(model, None)
+        return False
+
+    def _mark_model_warm(self, model: str) -> None:
+        ttl = _parse_keep_alive_seconds(self.keep_alive)
+        if ttl is None or ttl <= 0.0:
+            self._warm_until.pop(model, None)
+        elif math.isinf(ttl):
+            self._warm_until[model] = float("inf")
+        else:
+            self._warm_until[model] = time.monotonic() + ttl
+
+    def _effective_read_timeout(self, model: str, timeout: float | None) -> float:
+        if timeout is not None:
+            return float(timeout)
+        if self._is_model_warm(model):
+            return self.read_timeout
+        return max(self.read_timeout, self.first_load_timeout)
 
     def _new_sync_client(self, read_timeout: float) -> httpx.Client:
         kwargs: dict[str, Any] = {
             "base_url": self.base_url,
             "timeout": _build_timeout(self.connect_timeout, read_timeout),
+            "trust_env": False,
         }
         if self._sync_transport is not None:
             kwargs["transport"] = self._sync_transport
@@ -208,6 +258,7 @@ class OllamaClient:
         kwargs: dict[str, Any] = {
             "base_url": self.base_url,
             "timeout": _build_timeout(self.connect_timeout, read_timeout),
+            "trust_env": False,
         }
         if self._async_transport is not None:
             kwargs["transport"] = self._async_transport
@@ -275,7 +326,7 @@ class OllamaClient:
                 resp = client.post("/api/generate", json=payload)
                 resp.raise_for_status()
             latency_ms = (time.monotonic() - t0) * 1000.0
-            self._warmed_up = True
+            self._mark_model_warm(target_model)
             logger.info("Ollama warm_up succeeded: model=%s latency_ms=%.1f", target_model, latency_ms)
             return True
         except Exception as exc:  # noqa: BLE001
@@ -300,7 +351,7 @@ class OllamaClient:
                 resp = await client.post("/api/generate", json=payload)
                 resp.raise_for_status()
             latency_ms = (time.monotonic() - t0) * 1000.0
-            self._warmed_up = True
+            self._mark_model_warm(target_model)
             logger.info("Ollama async_warm_up succeeded: model=%s latency_ms=%.1f", target_model, latency_ms)
             return True
         except Exception as exc:  # noqa: BLE001
@@ -321,11 +372,7 @@ class OllamaClient:
         """Generate a completion synchronously; returns `None` on failure with WARNING log."""
         validate_local_ollama_url(self.base_url)
         target_model = validate_local_model(model or self.model)
-        effective_timeout = float(
-            timeout
-            if timeout is not None
-            else (self.read_timeout if self._warmed_up else max(self.read_timeout, self.first_load_timeout))
-        )
+        effective_timeout = self._effective_read_timeout(target_model, timeout)
         payload = _build_generate_payload(
             model=target_model,
             prompt=prompt,
@@ -344,7 +391,7 @@ class OllamaClient:
                     resp.raise_for_status()
                     data = resp.json()
                 latency_ms = (time.monotonic() - t0) * 1000.0
-                self._warmed_up = True
+                self._mark_model_warm(target_model)
                 result = _parse_generate_response(data, target_model, latency_ms)
                 logger.info(
                     "Ollama generate: model=%s latency_ms=%.1f token_count=%d",
@@ -379,11 +426,7 @@ class OllamaClient:
         """Generate a completion asynchronously; returns `None` on failure with WARNING log."""
         validate_local_ollama_url(self.base_url)
         target_model = validate_local_model(model or self.model)
-        effective_timeout = float(
-            timeout
-            if timeout is not None
-            else (self.read_timeout if self._warmed_up else max(self.read_timeout, self.first_load_timeout))
-        )
+        effective_timeout = self._effective_read_timeout(target_model, timeout)
         payload = _build_generate_payload(
             model=target_model,
             prompt=prompt,
@@ -402,7 +445,7 @@ class OllamaClient:
                     resp.raise_for_status()
                     data = resp.json()
                 latency_ms = (time.monotonic() - t0) * 1000.0
-                self._warmed_up = True
+                self._mark_model_warm(target_model)
                 result = _parse_generate_response(data, target_model, latency_ms)
                 logger.info(
                     "Ollama async_generate: model=%s latency_ms=%.1f token_count=%d",

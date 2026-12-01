@@ -199,6 +199,47 @@ class TestResilienceAndFallback:
             assert client.generate_json("hello") is None
         assert "invalid JSON" in caplog.text
 
+    def test_env_proxy_ignored_when_no_transport_injected(self, monkeypatch):
+        monkeypatch.setenv("HTTP_PROXY", "http://proxy.example.com:8080")
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:8443")
+
+        client = OllamaClient()
+        with client._new_sync_client(30.0) as sync_http:
+            assert sync_http.trust_env is False
+            assert sync_http._mounts == {}
+
+        async def _check_async():
+            async with client._new_async_client(30.0) as async_http:
+                assert async_http.trust_env is False
+                assert async_http._mounts == {}
+
+        asyncio.run(_check_async())
+
+    def test_warm_state_is_model_scoped_and_expires_after_keep_alive(self, monkeypatch):
+        now = 1000.0
+        monkeypatch.setattr("ai.client.time.monotonic", lambda: now)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"model": "qwen3.5:4b", "response": '{"ok": true}'})
+
+        client = OllamaClient(
+            model="qwen3.5:4b",
+            read_timeout=30.0,
+            first_load_timeout=60.0,
+            keep_alive="10m",
+            sync_transport=httpx.MockTransport(handler),
+        )
+        # Cold initially
+        assert client._effective_read_timeout("qwen3.5:4b", None) == 60.0
+        assert client.warm_up() is True
+        # Warm for qwen3.5:4b, still cold for qwen3.5:9b
+        assert client._effective_read_timeout("qwen3.5:4b", None) == 30.0
+        assert client._effective_read_timeout("qwen3.5:9b", None) == 60.0
+
+        # Advance 11 minutes past keep_alive=10m -> cold-load timeout restored
+        now += 660.0
+        assert client._effective_read_timeout("qwen3.5:4b", None) == 60.0
+
 
 # ---------------------------------------------------------------------------
 # Unit Tests — Async Concurrent Calls
