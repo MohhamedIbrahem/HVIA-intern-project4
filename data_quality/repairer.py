@@ -20,7 +20,7 @@ import json
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -125,28 +125,51 @@ def assert_mutable_schema(schema_name: str) -> str:
     return validate_schema_name(normalized)
 
 
+_TAG_KEY = "__dq_type__"
+
+
 def _encode_audit_value(val: Any) -> str:
-    """Encode a scalar Python/SQL value as JSON for lossless rollback."""
+    """Encode a Python/SQL scalar as JSON, preserving Decimal, date, and datetime."""
     if isinstance(val, Decimal):
-        val = float(val)
-    elif isinstance(val, datetime):
-        val = val.isoformat()
+        return json.dumps({_TAG_KEY: "decimal", "value": str(val)}, ensure_ascii=False)
+    if isinstance(val, datetime):
+        return json.dumps({_TAG_KEY: "datetime", "value": val.isoformat()}, ensure_ascii=False)
+    if isinstance(val, date):
+        return json.dumps({_TAG_KEY: "date", "value": val.isoformat()}, ensure_ascii=False)
     return json.dumps(val, ensure_ascii=False)
 
 
 def _decode_audit_value(encoded: str | None) -> Any:
-    """Decode a JSON-encoded audit value back into its Python scalar."""
+    """Decode a JSON-encoded audit value back into its exact Python scalar."""
     if encoded is None:
         return None
-    return json.loads(encoded)
+    parsed = json.loads(encoded)
+    if isinstance(parsed, dict) and _TAG_KEY in parsed:
+        kind = parsed[_TAG_KEY]
+        raw = parsed["value"]
+        if kind == "decimal":
+            return Decimal(raw)
+        if kind == "datetime":
+            return datetime.fromisoformat(raw)
+        if kind == "date":
+            return date.fromisoformat(raw)
+    return parsed
 
 
-def _coerce_pk_value(raw_pk: str) -> int | str:
-    """Convert stringified integer PK back to `int` when appropriate."""
+def _encode_pk_value(pk: int | str) -> str:
+    """Encode an int or str primary key as JSON to preserve exact type across rollback."""
+    return json.dumps(pk, ensure_ascii=False)
+
+
+def _decode_pk_value(encoded_pk: str) -> int | str:
+    """Decode a JSON-encoded primary key (preserving `str` like '001' vs `int` 1)."""
     try:
-        return int(raw_pk)
-    except ValueError:
-        return raw_pk
+        val = json.loads(encoded_pk)
+        if isinstance(val, (int, str)) and not isinstance(val, bool):
+            return val
+    except json.JSONDecodeError:
+        pass
+    return encoded_pk
 
 
 # ---------------------------------------------------------------------------
@@ -227,14 +250,20 @@ class RepairLogger:
     def _session_scope(self) -> Generator[Session, None, None]:
         if self._external_session is not None:
             if self._ensure_schema:
-                ensure_dq_audit_schema(self._external_session)
-                self._ensure_schema = False
+                exists = self._external_session.execute(
+                    text("SELECT to_regclass('dq_audit.ai_suggestions')")
+                ).scalar()
+                if exists is None:
+                    ensure_dq_audit_schema(self._external_session)
             yield self._external_session
         else:
             with get_session() as admin_session:
                 if self._ensure_schema:
-                    ensure_dq_audit_schema(admin_session)
-                    self._ensure_schema = False
+                    exists = admin_session.execute(
+                        text("SELECT to_regclass('dq_audit.ai_suggestions')")
+                    ).scalar()
+                    if exists is None:
+                        ensure_dq_audit_schema(admin_session)
                 yield admin_session
 
     def start_batch(self, *, notes: str | None = None, batch_id: str | None = None) -> str:
@@ -278,7 +307,11 @@ class RepairLogger:
         """Context manager that starts a batch and marks it COMPLETED or FAILED."""
         bid = self.start_batch(notes=notes)
         try:
-            yield bid
+            if self._external_session is not None:
+                with self._external_session.begin_nested():
+                    yield bid
+            else:
+                yield bid
         except Exception:
             self.complete_batch(bid, status="FAILED")
             raise
@@ -309,14 +342,24 @@ class RepairLogger:
         `dq_audit.lineage_links` record.
         """
         safe_schema = assert_mutable_schema(schema_name)
+        if column_name == pk_column:
+            raise ValueError(
+                f"Cannot repair primary-key column {pk_column!r} directly; key mutation breaks rollback."
+            )
+        encoded_new = _encode_audit_value(new_value)
+        encoded_pk = _encode_pk_value(record_pk)
+
         q_schema = quote_ident(safe_schema)
         q_table = quote_ident(table_name)
         q_col = quote_ident(column_name)
         q_pk = quote_ident(pk_column)
 
-        with self._session_scope() as session:
+        with self._session_scope() as session, session.begin_nested():
             row = session.execute(
-                text(f"SELECT {q_col} AS cur_val FROM {q_schema}.{q_table} WHERE {q_pk} = :pk"),
+                text(
+                    f"SELECT {q_col} AS cur_val FROM {q_schema}.{q_table} "
+                    f"WHERE {q_pk} = :pk FOR UPDATE"
+                ),
                 {"pk": record_pk},
             ).mappings().first()
             if row is None:
@@ -324,6 +367,7 @@ class RepairLogger:
                     f"Target row not found: {safe_schema}.{table_name}({pk_column}={record_pk!r})"
                 )
             old_val = row["cur_val"]
+            encoded_old = _encode_audit_value(old_val)
 
             session.execute(
                 text(f"UPDATE {q_schema}.{q_table} SET {q_col} = :new_val WHERE {q_pk} = :pk"),
@@ -344,10 +388,10 @@ class RepairLogger:
                     "schema_name": safe_schema,
                     "table_name": table_name,
                     "pk_column": pk_column,
-                    "record_pk": str(record_pk),
+                    "record_pk": encoded_pk,
                     "column_name": column_name,
-                    "old_value": _encode_audit_value(old_val),
-                    "new_value": _encode_audit_value(new_value),
+                    "old_value": encoded_old,
+                    "new_value": encoded_new,
                     "rule_id": rule_id,
                     "reason": reason,
                     "tier": tier,
@@ -488,12 +532,18 @@ class RepairLogger:
                 q_col = quote_ident(entry["column_name"])
                 q_pk = quote_ident(entry["pk_column"])
                 old_val = _decode_audit_value(entry["old_value"])
-                pk_val = _coerce_pk_value(entry["record_pk"])
+                pk_val = _decode_pk_value(entry["record_pk"])
 
-                session.execute(
+                res = session.execute(
                     text(f"UPDATE {q_schema}.{q_table} SET {q_col} = :old_val WHERE {q_pk} = :pk"),
                     {"old_val": old_val, "pk": pk_val},
                 )
+                if res.rowcount != 1:
+                    raise LookupError(
+                        f"Rollback target row missing or ambiguous: "
+                        f"{safe_schema}.{entry['table_name']}({entry['pk_column']}={pk_val!r}), "
+                        f"rowcount={res.rowcount}"
+                    )
                 session.execute(
                     text("UPDATE dq_audit.repair_log SET rolled_back = TRUE WHERE id = :id"),
                     {"id": entry["id"]},

@@ -16,16 +16,20 @@ Integration tests (`-m integration`, savepoint-isolated `db_session`):
 
 from __future__ import annotations
 
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from data_quality.repairer import (
     DQ_AUDIT_DDL,
     RepairLogger,
     _decode_audit_value,
+    _decode_pk_value,
     _encode_audit_value,
+    _encode_pk_value,
     assert_mutable_schema,
     ensure_dq_audit_schema,
 )
@@ -67,15 +71,44 @@ class TestRepairerUnit:
 
     @pytest.mark.parametrize(
         "value",
-        [None, 0, 42, 3.14, True, False, "عرض 6 قطع", Decimal("12.50")],
+        [
+            None,
+            0,
+            42,
+            3.14,
+            True,
+            False,
+            "عرض 6 قطع",
+            Decimal(9007199254740993),
+            date(2026, 11, 25),
+            datetime(2026, 11, 25, 14, 30, tzinfo=UTC),
+        ],
     )
     def test_audit_value_round_trip(self, value):
         encoded = _encode_audit_value(value)
         decoded = _decode_audit_value(encoded)
-        if isinstance(value, Decimal):
-            assert decoded == float(value)
-        else:
-            assert decoded == value
+        assert decoded == value
+        assert type(decoded) is type(value)
+
+    def test_pk_value_preserves_str_vs_int(self):
+        assert _decode_pk_value(_encode_pk_value("001")) == "001"
+        assert isinstance(_decode_pk_value(_encode_pk_value("001")), str)
+        assert _decode_pk_value(_encode_pk_value(10)) == 10
+        assert isinstance(_decode_pk_value(_encode_pk_value(10)), int)
+
+    def test_repairing_pk_column_raises_value_error(self):
+        logger = RepairLogger(session=object(), ensure_schema=False)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="primary-key column"):
+            logger.apply_repair(
+                batch_id="b1",
+                schema_name="staging",
+                table_name="products",
+                record_pk=10,
+                column_name="id",
+                new_value=20,
+                rule_id="R1",
+                reason="test",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -211,3 +244,75 @@ class TestRepairLogIntegration:
         ).mappings().one()
         assert row["status"] == "APPLIED"
         assert row["reviewed_by"] == "admin"
+
+    def test_text_pk_date_and_decimal_rollback_and_failed_batch_recovery(self, db_session):
+        ensure_dq_audit_schema(db_session)
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS staging"))
+        db_session.execute(
+            text(
+                "CREATE TABLE staging._test_text_pk_p3t03 "
+                "(code text PRIMARY KEY, doc_date date, amount numeric(20, 0) NOT NULL CHECK (amount >= 0))"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO staging._test_text_pk_p3t03 (code, doc_date, amount) "
+                "VALUES ('001', DATE '2026-01-01', 9007199254740993)"
+            )
+        )
+
+        repairer = RepairLogger(session=db_session, executed_by="pytest")
+        with repairer.batch(notes="text pk + date + decimal") as bid:
+            repairer.apply_repair(
+                batch_id=bid,
+                schema_name="staging",
+                table_name="_test_text_pk_p3t03",
+                pk_column="code",
+                record_pk="001",
+                column_name="doc_date",
+                new_value=date(2026, 12, 1),
+                rule_id="DATE_FIX",
+                reason="Fix date",
+            )
+            repairer.apply_repair(
+                batch_id=bid,
+                schema_name="staging",
+                table_name="_test_text_pk_p3t03",
+                pk_column="code",
+                record_pk="001",
+                column_name="amount",
+                new_value=Decimal(100),
+                rule_id="AMT_FIX",
+                reason="Update amount",
+            )
+
+        summary = repairer.rollback_batch(bid)
+        assert summary.reverted_count == 2
+        reverted = db_session.execute(
+            text("SELECT doc_date, amount FROM staging._test_text_pk_p3t03 WHERE code = '001'")
+        ).mappings().one()
+        assert reverted["doc_date"] == date(2026, 1, 1)
+        assert reverted["amount"] == Decimal(9007199254740993)
+
+        # Failed batch (CHECK violation) recovers external tx via savepoint and records FAILED
+        failed_bid = None
+        with pytest.raises(IntegrityError), repairer.batch(notes="will fail") as bid2:
+            failed_bid = bid2
+            repairer.apply_repair(
+                batch_id=bid2,
+                schema_name="staging",
+                table_name="_test_text_pk_p3t03",
+                pk_column="code",
+                record_pk="001",
+                column_name="amount",
+                new_value=Decimal(-5),
+                rule_id="BAD",
+                reason="Violates CHECK",
+            )
+
+        assert failed_bid is not None
+        status_row = db_session.execute(
+            text("SELECT status FROM dq_audit.repair_batches WHERE batch_id = :bid"),
+            {"bid": failed_bid},
+        ).mappings().one()
+        assert status_row["status"] == "FAILED"
