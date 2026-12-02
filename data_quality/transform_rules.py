@@ -99,6 +99,19 @@ NORMALIZED_KEY_TARGETS: dict[str, str] = {
     "manual_product_suggestions": "name",
 }
 
+# Pipeline-owned target schemas permitted for destructive clone/repair writes
+REPAIR_TARGET_SCHEMAS: frozenset[str] = frozenset({"staging"})
+
+
+def _validate_repair_target(target_schema: str) -> str:
+    """Ensure destructive repair writes only target a pipeline-owned mutable schema."""
+    dst = assert_mutable_schema(target_schema)
+    if dst not in REPAIR_TARGET_SCHEMAS:
+        raise PermissionError(
+            f"Repair pipeline target schema must be one of {sorted(REPAIR_TARGET_SCHEMAS)}, got {dst!r}"
+        )
+    return dst
+
 TIER1_PHONE_TARGETS: tuple[tuple[str, str], ...] = (
     ("customers", "phone"),
     ("branches", "phone"),
@@ -266,7 +279,7 @@ def clone_raw_to_staging(
     adding DQ metadata and search/match columns.
     """
     src = validate_schema_name(source_schema)
-    dst = assert_mutable_schema(target_schema)
+    dst = _validate_repair_target(target_schema)
     if src == dst:
         raise ValueError(f"Source and target schemas must be distinct, got {src!r}")
     meta = metadata or inspect_schema(schema=src, session=session)
@@ -419,7 +432,7 @@ def run_repairs(
     Step 4: Unresolved flagging & row/financial parity verification
     """
     src = validate_schema_name(source_schema)
-    dst = assert_mutable_schema(target_schema)
+    dst = _validate_repair_target(target_schema)
     if src == dst:
         raise ValueError(f"Source and target schemas must be distinct, got {src!r}")
     t0 = time.monotonic()
@@ -714,9 +727,12 @@ def run_repairs(
                             tier3_unresolved += 1
 
             # --- Step 3b: Manual Product -> Catalog Matching ---
-            catalog_ids_by_name: dict[str, list[int]] = defaultdict(list)
+            catalog_entries_by_name: dict[str, list[tuple[int, str]]] = defaultdict(list)
+            sanitized_catalog_entries: dict[str, list[tuple[int, str]]] = defaultdict(list)
             for pid, pname, _ in catalog_products:
-                catalog_ids_by_name[pname].append(pid)
+                entry = (pid, pname)
+                catalog_entries_by_name[pname].append(entry)
+                sanitized_catalog_entries[sanitize_text(pname)].append(entry)
 
             for tbl_name, name_col, where_extra in (
                 ("manual_product_suggestions", "name", "WHERE name IS NOT NULL"),
@@ -763,15 +779,14 @@ def run_repairs(
                         status=match_res.status,
                         batch_id=batch_id,
                     )
-                    matched_ids = (
-                        catalog_ids_by_name.get(match_res.matched_candidate, [])
+                    matches = (
+                        sanitized_catalog_entries.get(match_res.matched_candidate)
+                        or catalog_entries_by_name.get(match_res.matched_candidate, [])
                         if match_res.matched_candidate is not None
                         else []
                     )
-                    if match_res.status == "ACCEPTED" and len(matched_ids) == 1:
-                        matched_name = match_res.matched_candidate
-                        assert matched_name is not None
-                        matched_pid = matched_ids[0]
+                    if match_res.status == "ACCEPTED" and len(matches) == 1:
+                        matched_pid, matched_name = matches[0]
                         for rid in rids:
                             repairer.apply_repair(
                                 batch_id=batch_id,
@@ -805,7 +820,7 @@ def run_repairs(
                     else:
                         flag_code = (
                             "TIER2_AMBIGUOUS_CATALOG_PRODUCT_ID"
-                            if match_res.status == "ACCEPTED" and len(matched_ids) > 1
+                            if match_res.status == "ACCEPTED" and len(matches) > 1
                             else f"TIER2_UNMATCHED_{match_res.status}"
                         )
                         for rid in rids:
@@ -1002,16 +1017,18 @@ def _cli_main() -> int:
     )
     args = parser.parse_args()
 
+    from pathlib import Path
+
     try:
-        validate_schema_name(args.source)
-        assert_mutable_schema(args.target)
+        src = validate_schema_name(args.source)
+        dst = _validate_repair_target(args.target)
+        if src == dst:
+            raise ValueError(f"Source and target schemas must be distinct, got {src!r}")
+        report = run_repairs(source_schema=src, target_schema=dst)
     except (ValueError, PermissionError) as exc:
         logger.error("Invalid schema configuration: %s", exc)
         return 2
 
-    from pathlib import Path
-
-    report = run_repairs(source_schema=args.source, target_schema=args.target)
     atomic_write_text(Path(args.json_out).resolve(), report.model_dump_json(indent=2))
     return 0 if (report.parity and report.parity.all_parity_ok) else 1
 

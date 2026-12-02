@@ -83,6 +83,26 @@ class TestTransformHelpersUnit:
         with pytest.raises(PermissionError, match="immutable|read-only"):
             run_repairs(target_schema="raw")
 
+    @pytest.mark.parametrize("bad_target", ["public", "analytics", "dq_audit"])
+    def test_run_repairs_blocks_non_staging_target_schemas(self, bad_target: str):
+        with pytest.raises(PermissionError, match="staging|read-only"):
+            run_repairs(target_schema=bad_target)
+
+    def test_cli_main_exits_2_on_identical_or_disallowed_schemas(self, monkeypatch):
+        import sys
+
+        from data_quality.transform_rules import _cli_main
+
+        monkeypatch.setattr(
+            sys, "argv", ["data_quality.transform_rules", "--source", "staging", "--target", "staging"]
+        )
+        assert _cli_main() == 2
+
+        monkeypatch.setattr(
+            sys, "argv", ["data_quality.transform_rules", "--source", "raw", "--target", "analytics"]
+        )
+        assert _cli_main() == 2
+
 
 # ---------------------------------------------------------------------------
 # Integration Tests (Savepoint-Isolated PostgreSQL `db_session`)
@@ -481,3 +501,93 @@ class TestRepairsIntegration:
             {"bid": rep_fail.batch_id},
         ).scalar_one()
         assert fail_status == "FAILED"
+
+    def test_step3b_sanitized_catalog_lookup_and_collision_ambiguity(self, db_session):
+        """
+        Catalog names containing PII sanitize cleanly in AIAdvisor prompts (`EMAIL_***`)
+        and map back to the original catalog product name; distinct catalog products
+        that collide after sanitization trigger `TIER2_AMBIGUOUS_CATALOG_PRODUCT_ID`.
+        """
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        for tbl in (
+            "payments",
+            "manual_product_suggestions",
+            "invoice_items",
+            "invoices",
+            "products",
+            "customers",
+        ):
+            db_session.execute(text(f"DROP TABLE IF EXISTS analytics.{tbl} CASCADE"))
+
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.products ("
+                "id integer PRIMARY KEY, name varchar(120), category_id integer, "
+                "created_at timestamptz, updated_at timestamptz)"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.products VALUES "
+                "(10, 'عرض support@example.com', NULL, NOW(), NOW()),"
+                "(20, 'منتج a@one.com', NULL, NOW(), NOW()),"
+                "(21, 'منتج b@two.com', NULL, NOW(), NOW())"
+            )
+        )
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.manual_product_suggestions "
+                "(id integer PRIMARY KEY, name varchar(120))"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.manual_product_suggestions VALUES "
+                "(1, 'عرض سبورت'), (2, 'منتج أي')"
+            )
+        )
+
+        mock_client = MagicMock(spec=OllamaClient)
+        mock_client.is_available.return_value = True
+
+        def _fake_gen(prompt: str, **kwargs):
+            if "Group these Arabic product names" in prompt:
+                return {"groups": []}
+            if "Manual entry:" in prompt:
+                if "عرض سبورت" in prompt:
+                    return {"matched_candidate": "عرض EMAIL_***", "confidence": 0.94}
+                if "منتج أي" in prompt:
+                    return {"matched_candidate": "منتج EMAIL_***", "confidence": 0.94}
+            return None
+
+        mock_client.generate_json.side_effect = _fake_gen
+        rep = run_repairs(
+            session=db_session,
+            source_schema="analytics",
+            target_schema="staging",
+            advisor=AIAdvisor(client=mock_client),
+            executed_by="pytest_sanitized_catalog",
+        )
+        assert rep.tier2_manual_matches_applied == 1
+
+        # Unique sanitized match restores original catalog name & product_id
+        m1 = db_session.execute(
+            text(
+                "SELECT _matched_product_id, _matched_product_name, _dq_flags "
+                "FROM staging.manual_product_suggestions WHERE id = 1"
+            )
+        ).mappings().one()
+        assert m1["_matched_product_id"] == 10
+        assert m1["_matched_product_name"] == "عرض support@example.com"
+        assert "TIER2_AI_CATALOG_MATCHED" in m1["_dq_flags"]
+
+        # Sanitization collision (products 20 & 21 -> 'منتج EMAIL_***') goes to TIER3_REVIEW
+        m2 = db_session.execute(
+            text(
+                "SELECT _matched_product_id, _dq_status, _dq_flags "
+                "FROM staging.manual_product_suggestions WHERE id = 2"
+            )
+        ).mappings().one()
+        assert m2["_matched_product_id"] is None
+        assert m2["_dq_status"] == "TIER3_REVIEW"
+        assert "TIER2_AMBIGUOUS_CATALOG_PRODUCT_ID" in m2["_dq_flags"]
