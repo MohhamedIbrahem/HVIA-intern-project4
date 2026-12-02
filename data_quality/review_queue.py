@@ -8,19 +8,25 @@ tables without ever mutating `raw` or storing raw PII:
 
 - `dq_audit.financial_discrepancies`: computed vs stored monetary values,
   variances, severity, and `OPEN` / `EXPLAINED` / `RESOLVED` lifecycle.
-- `dq_audit.duplicate_clusters`: member PKs, similarity scores, non-PII AI
-  advisory metadata, and `PENDING` / `APPROVED` / `REJECTED` / `DEFERRED` status.
+- `dq_audit.duplicate_clusters`: stable membership-keyed clusters, similarity
+  scores, non-PII AI advisory metadata, and review status.
 - `dq_audit.review_queue`: unified Tier-2/Tier-3 human review queue linking
   AI suggestions, financial discrepancies, duplicate clusters, and Tier-3 rows
   with validated state transitions, reviewer attribution, rationale, and timestamps.
 
-Also exposes CLI helpers to populate the queue and export/import review
-decisions atomically as JSON.
+Immutability & Concurrency Guarantees:
+- Once a discrepancy, duplicate cluster, or review queue entry leaves `OPEN` /
+  `PENDING`, its reviewed evidence is never mutated in place; changed evidence on
+  a subsequent scan creates a new version (`:v2`, `:v3`, ...) instead.
+- All audit writes follow one canonical lock order
+  (`financial_discrepancies` -> `duplicate_clusters` -> `review_queue`) inside a
+  single transaction/savepoint.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import Counter
@@ -38,13 +44,19 @@ from sqlalchemy.orm import Session
 from config.logging_config import get_logger, log_execution, setup_logging
 from config.settings import PROJECT_ROOT
 from data_quality.repairer import ensure_dq_audit_schema
-from data_quality.rules._audit_common import quote_ident, resolve_row_key_columns
+from data_quality.rules._audit_common import (
+    classify_scan_error,
+    execute_in_savepoint,
+    extract_record_id,
+    quote_ident,
+    resolve_row_key_columns,
+)
 from data_quality.rules.completeness import scan_schema_completeness
 from data_quality.rules.duplicates import scan_schema_duplicates
 from data_quality.rules.referential import scan_schema_referential
 from db.connection import get_session
-from db.inspector import atomic_write_text, inspect_schema
-from db.queries import validate_schema_name
+from db.inspector import SchemaMetadata, atomic_write_text, inspect_schema
+from db.queries import begin_repeatable_read_sync, validate_schema_name
 
 logger = get_logger(__name__)
 
@@ -160,6 +172,7 @@ REVIEW_QUEUE_DDL: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS ix_dq_audit_review_queue_status ON dq_audit.review_queue(status)",
     "CREATE INDEX IF NOT EXISTS ix_dq_audit_review_queue_type_tier ON dq_audit.review_queue(item_type, tier)",
+    "CREATE INDEX IF NOT EXISTS ix_dq_audit_review_queue_schema ON dq_audit.review_queue(source_schema)",
 )
 
 
@@ -258,6 +271,7 @@ class ReviewQueueSummary(BaseModel):
     counts_by_item_type: dict[str, int] = Field(default_factory=dict)
     counts_by_tier: dict[str, int] = Field(default_factory=dict)
     financial_counts_by_code: dict[str, int] = Field(default_factory=dict)
+    scan_errors: list[str] = Field(default_factory=list)
 
 
 class DecisionImportResult(BaseModel):
@@ -270,7 +284,7 @@ class DecisionImportResult(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Internal Helpers (Non-PII, Exact Numeric Lookups & Transition Validation)
+# Internal Helpers (Validation, Snapshot Reads, Stable Keys & Conversions)
 # ---------------------------------------------------------------------------
 def _to_dec(val: Any) -> Decimal | None:
     if val is None:
@@ -280,20 +294,39 @@ def _to_dec(val: Any) -> Decimal | None:
     return Decimal(str(val))
 
 
-def _validate_reviewer(name: str) -> str:
-    cleaned = name.strip() if isinstance(name, str) else ""
-    if not cleaned:
+def _quant4(val: Decimal | None) -> Decimal | None:
+    return val.quantize(Decimal("0.0001")) if val is not None else None
+
+
+def _validate_reviewer(name: Any) -> str:
+    if not isinstance(name, str) or not name.strip():
         raise ValueError("Reviewer/resolver identifier must be a non-empty string.")
-    return cleaned
+    return name.strip()
 
 
-def _validate_optional_text(text_val: str | None, field_name: str) -> str | None:
+def _validate_optional_text(text_val: Any, field_name: str) -> str | None:
     if text_val is None:
         return None
+    if not isinstance(text_val, str):
+        raise TypeError(f"{field_name} must be a string or None, got {type(text_val).__name__}.")
     cleaned = text_val.strip()
     if not cleaned:
         raise ValueError(f"{field_name} cannot be blank whitespace when provided.")
     return cleaned
+
+
+def _stable_cluster_membership_key(
+    schema: str,
+    table_name: str,
+    column_name: str,
+    member_pks: list[int | str],
+) -> str:
+    """Compute a membership-bound deterministic cluster key independent of scan component order."""
+    canonical_members = sorted(str(pk) for pk in member_pks)
+    digest = hashlib.sha256(
+        json.dumps([table_name, column_name, canonical_members], ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"{schema}:{table_name}:{column_name}:{digest}"
 
 
 def validate_review_transition(current_status: str, new_status: str) -> ReviewStatus:
@@ -326,46 +359,93 @@ def validate_discrepancy_transition(current_status: str, new_status: str) -> Dis
     return new_status  # type: ignore[return-value]
 
 
-def _fetch_cancelled_paid_amounts(
+def _scan_cancelled_payments_once(
     session: Session,
     schema: str,
-    invoice_ids: list[int],
-) -> dict[int, Decimal]:
-    if not invoice_ids:
-        return {}
+    meta: SchemaMetadata,
+    tolerance: float,
+    errors: list[str],
+) -> list[tuple[int, Decimal]]:
+    """Detect and capture `paid_amount` for `CANCELLED_WITH_POSITIVE_PAYMENT` in one query."""
+    inv_meta = meta.tables.get("invoices")
+    if inv_meta is None:
+        return []
+    cols = {c.name for c in inv_meta.columns}
+    if not {"id", "status", "paid_amount"} <= cols:
+        return []
     q_schema = quote_ident(schema)
-    rows = (
-        session.execute(
-            text(f"SELECT id, paid_amount FROM {q_schema}.invoices WHERE id = ANY(:ids)"),
-            {"ids": invoice_ids},
+    try:
+        rows = execute_in_savepoint(
+            session,
+            lambda ex: ex.execute(
+                text(
+                    f"SELECT id, paid_amount FROM {q_schema}.invoices "
+                    "WHERE UPPER(TRIM(COALESCE(status::text, ''))) = 'CANCELLED' "
+                    "AND paid_amount IS NOT NULL AND paid_amount > :tol ORDER BY id"
+                ),
+                {"tol": Decimal(str(tolerance))},
+            )
+            .mappings()
+            .all(),
         )
-        .mappings()
-        .all()
-    )
-    return {int(r["id"]): _to_dec(r["paid_amount"]) or Decimal(0) for r in rows}
+    except Exception as exc:  # noqa: BLE001
+        code = classify_scan_error(exc)
+        logger.error("Cancelled positive payment probe failed on %r (%s)", schema, code)
+        errors.append(f"cancelled_payments.{schema}: {code}")
+        return []
+    return [(int(r["id"]), Decimal(str(r["paid_amount"])).quantize(Decimal("0.0001"))) for r in rows]
 
 
-def _fetch_cost_prices(
+def _scan_sale_below_cost_once(
     session: Session,
     schema: str,
+    meta: SchemaMetadata,
     table_name: str,
+    sale_col: str,
     cost_col: str,
-    record_ids: list[int],
-) -> dict[int, Decimal]:
-    if not record_ids:
-        return {}
+    errors: list[str],
+) -> list[tuple[str, Decimal, Decimal]]:
+    """Detect and capture `(record_pk, sale_val, cost_val)` for `SALE_BELOW_COST` in one query."""
+    t_meta = meta.tables.get(table_name)
+    if t_meta is None:
+        return []
+    cols = {c.name for c in t_meta.columns}
+    if not {sale_col, cost_col} <= cols:
+        return []
+    pk_cols = resolve_row_key_columns(t_meta)
+    pk_select = ", ".join(quote_ident(c) for c in pk_cols)
+    select_head = f"{pk_select}, " if pk_cols else ""
+    order_sql = f" ORDER BY {', '.join(quote_ident(c) for c in pk_cols)}" if pk_cols else ""
     q_schema = quote_ident(schema)
-    q_table = quote_ident(table_name)
+    q_tbl = quote_ident(table_name)
+    q_sale = quote_ident(sale_col)
     q_cost = quote_ident(cost_col)
-    rows = (
-        session.execute(
-            text(f"SELECT id, {q_cost} AS cost_val FROM {q_schema}.{q_table} WHERE id = ANY(:ids)"),
-            {"ids": record_ids},
+    try:
+        rows = execute_in_savepoint(
+            session,
+            lambda ex: ex.execute(
+                text(
+                    f"SELECT {select_head}{q_sale} AS sale_val, {q_cost} AS cost_val "
+                    f"FROM {q_schema}.{q_tbl} "
+                    f"WHERE {q_sale} IS NOT NULL AND {q_cost} IS NOT NULL AND {q_sale} < {q_cost}{order_sql}"
+                )
+            )
+            .mappings()
+            .all(),
         )
-        .mappings()
-        .all()
-    )
-    return {int(r["id"]): _to_dec(r["cost_val"]) or Decimal(0) for r in rows}
+    except Exception as exc:  # noqa: BLE001
+        code = classify_scan_error(exc)
+        logger.error("Sale-below-cost probe failed on %r.%r (%s)", schema, table_name, code)
+        errors.append(f"sale_below_cost.{table_name}: {code}")
+        return []
+
+    results: list[tuple[str, Decimal, Decimal]] = []
+    for idx, r in enumerate(rows, start=1):
+        pk_str = str(extract_record_id(r, pk_cols, idx))
+        sale_dec = Decimal(str(r["sale_val"])).quantize(Decimal("0.0001"))
+        cost_dec = Decimal(str(r["cost_val"])).quantize(Decimal("0.0001"))
+        results.append((pk_str, sale_dec, cost_dec))
+    return results
 
 
 def _row_to_discrepancy(row: Any) -> FinancialDiscrepancyRecord:
@@ -487,7 +567,7 @@ class ReviewQueueManager:
         self._ensure_schema = ensure_schema
 
     @contextmanager
-    def _session_scope(self) -> Generator[Session, None, None]:
+    def _session_scope(self, *, repeatable_read: bool = False) -> Generator[Session, None, None]:
         if self._external_session is not None:
             if self._ensure_schema:
                 exists = self._external_session.execute(
@@ -498,6 +578,8 @@ class ReviewQueueManager:
             yield self._external_session
         else:
             with get_session() as admin_session:
+                if repeatable_read:
+                    begin_repeatable_read_sync(admin_session)
                 if self._ensure_schema:
                     exists = admin_session.execute(
                         text("SELECT to_regclass('dq_audit.review_queue')")
@@ -506,11 +588,11 @@ class ReviewQueueManager:
                         ensure_review_queue_schema(admin_session)
                 yield admin_session
 
-    def _upsert_discrepancy(
+    def _persist_versioned_discrepancy(
         self,
         session: Session,
         *,
-        discrepancy_key: str,
+        base_key: str,
         source_schema: str,
         table_name: str,
         record_pk: str,
@@ -520,8 +602,91 @@ class ReviewQueueManager:
         variance: Decimal,
         severity: SeverityLevel,
         diagnostic_summary: str,
-    ) -> int:
-        row_id = session.execute(
+    ) -> tuple[int, str]:
+        """
+        Persist a financial discrepancy while preserving reviewed evidence immutably.
+
+        - `OPEN` row: updates values in place.
+        - `EXPLAINED` / `RESOLVED` row with identical evidence: preserves row unchanged.
+        - `EXPLAINED` / `RESOLVED` row with changed evidence: inserts a new version
+          (`{base_key}:v2`, ...) with `OPEN` status.
+        """
+        existing = (
+            session.execute(
+                text(
+                    "SELECT id, discrepancy_key, computed_value, stored_value, variance, status "
+                    "FROM dq_audit.financial_discrepancies "
+                    "WHERE discrepancy_key = :base_key OR discrepancy_key LIKE :prefix "
+                    "ORDER BY id DESC FOR UPDATE"
+                ),
+                {"base_key": base_key, "prefix": f"{base_key}:v%"},
+            )
+            .mappings()
+            .all()
+        )
+        new_comp = _quant4(computed_value)
+        new_stor = _quant4(stored_value)
+        new_var = variance.quantize(Decimal("0.0001"))
+
+        if not existing:
+            disc_key = base_key
+            row_id = session.execute(
+                text(
+                    "INSERT INTO dq_audit.financial_discrepancies ("
+                    "  discrepancy_key, source_schema, table_name, record_pk, check_code, "
+                    "  computed_value, stored_value, variance, severity, status, diagnostic_summary"
+                    ") VALUES ("
+                    "  :discrepancy_key, :source_schema, :table_name, :record_pk, :check_code, "
+                    "  :computed_value, :stored_value, :variance, :severity, 'OPEN', :diagnostic_summary"
+                    ") RETURNING id"
+                ),
+                {
+                    "discrepancy_key": disc_key,
+                    "source_schema": source_schema,
+                    "table_name": table_name,
+                    "record_pk": record_pk,
+                    "check_code": check_code,
+                    "computed_value": new_comp,
+                    "stored_value": new_stor,
+                    "variance": new_var,
+                    "severity": severity,
+                    "diagnostic_summary": diagnostic_summary,
+                },
+            ).scalar_one()
+            return int(row_id), disc_key
+
+        latest = existing[0]
+        latest_id = int(latest["id"])
+        latest_key = str(latest["discrepancy_key"])
+
+        if latest["status"] == "OPEN":
+            session.execute(
+                text(
+                    "UPDATE dq_audit.financial_discrepancies "
+                    "SET computed_value = :computed_value, stored_value = :stored_value, "
+                    "    variance = :variance, severity = :severity, "
+                    "    diagnostic_summary = :diagnostic_summary "
+                    "WHERE id = :id"
+                ),
+                {
+                    "id": latest_id,
+                    "computed_value": new_comp,
+                    "stored_value": new_stor,
+                    "variance": new_var,
+                    "severity": severity,
+                    "diagnostic_summary": diagnostic_summary,
+                },
+            )
+            return latest_id, latest_key
+
+        old_comp = _quant4(_to_dec(latest["computed_value"]))
+        old_stor = _quant4(_to_dec(latest["stored_value"]))
+        old_var = _quant4(_to_dec(latest["variance"]))
+        if old_comp == new_comp and old_stor == new_stor and old_var == new_var:
+            return latest_id, latest_key
+
+        next_key = f"{base_key}:v{len(existing) + 1}"
+        new_id = session.execute(
             text(
                 "INSERT INTO dq_audit.financial_discrepancies ("
                 "  discrepancy_key, source_schema, table_name, record_pk, check_code, "
@@ -529,28 +694,22 @@ class ReviewQueueManager:
                 ") VALUES ("
                 "  :discrepancy_key, :source_schema, :table_name, :record_pk, :check_code, "
                 "  :computed_value, :stored_value, :variance, :severity, 'OPEN', :diagnostic_summary"
-                ") ON CONFLICT (discrepancy_key) DO UPDATE SET "
-                "  computed_value = EXCLUDED.computed_value, "
-                "  stored_value = EXCLUDED.stored_value, "
-                "  variance = EXCLUDED.variance, "
-                "  severity = EXCLUDED.severity, "
-                "  diagnostic_summary = EXCLUDED.diagnostic_summary "
-                "RETURNING id"
+                ") RETURNING id"
             ),
             {
-                "discrepancy_key": discrepancy_key,
+                "discrepancy_key": next_key,
                 "source_schema": source_schema,
                 "table_name": table_name,
                 "record_pk": record_pk,
                 "check_code": check_code,
-                "computed_value": computed_value,
-                "stored_value": stored_value,
-                "variance": variance,
+                "computed_value": new_comp,
+                "stored_value": new_stor,
+                "variance": new_var,
                 "severity": severity,
                 "diagnostic_summary": diagnostic_summary,
             },
         ).scalar_one()
-        return int(row_id)
+        return int(new_id), next_key
 
     def _extract_and_persist_financial(
         self,
@@ -558,13 +717,14 @@ class ReviewQueueManager:
         *,
         source_schema: str,
         tolerance: float,
-    ) -> tuple[list[FinancialDiscrepancyRecord], dict[str, int]]:
+    ) -> tuple[list[FinancialDiscrepancyRecord], dict[str, int], list[str]]:
         schema = validate_schema_name(source_schema)
+        meta = inspect_schema(schema=schema, session=session)
         ref_report = scan_schema_referential(schema=schema, tolerance=tolerance, session=session)
         comp_report = scan_schema_completeness(schema=schema, session=session)
+        scan_errors: list[str] = [*ref_report.errors, *comp_report.errors]
 
-        # Deduplicate cleanly by `(table_name, record_pk, check_code)` so e.g.
-        # `treasury_additions:NEGATIVE_AMOUNT` emitted by both modules isn't double-counted.
+        # Deduplicate uniformly by `(table_name, record_pk, check_code)`.
         staged: dict[tuple[str, str, str], dict[str, Any]] = {}
 
         # 1. Invoice / item / payment arithmetic discrepancies
@@ -581,29 +741,21 @@ class ReviewQueueManager:
                 "variance": Decimal(str(arith.variance)).quantize(Decimal("0.0001")),
                 "severity": arith.severity,
                 "diagnostic_summary": arith.diagnostic_summary,
-                "tier": arith.repair_tier,
             }
 
-        # 2. Cancelled invoices retaining positive paid_amount
-        cancelled_paid_ids = [
-            f.invoice_id for f in ref_report.cancelled_order_findings if f.issue_code == "CANCELLED_WITH_POSITIVE_PAYMENT"
-        ]
-        paid_lookup = _fetch_cancelled_paid_amounts(session, schema, cancelled_paid_ids)
-        for c_finding in ref_report.cancelled_order_findings:
-            if c_finding.issue_code != "CANCELLED_WITH_POSITIVE_PAYMENT":
-                continue
-            paid_dec = paid_lookup.get(c_finding.invoice_id, Decimal(0))
-            pk = str(c_finding.invoice_id)
-            staged[("invoices", pk, c_finding.issue_code)] = {
+        # 2. Cancelled invoices retaining positive paid_amount (single-query detection + value capture)
+        cancelled_paid = _scan_cancelled_payments_once(session, schema, meta, tolerance, scan_errors)
+        for inv_id, paid_dec in cancelled_paid:
+            pk = str(inv_id)
+            staged[("invoices", pk, "CANCELLED_WITH_POSITIVE_PAYMENT")] = {
                 "table_name": "invoices",
                 "record_pk": pk,
-                "check_code": c_finding.issue_code,
+                "check_code": "CANCELLED_WITH_POSITIVE_PAYMENT",
                 "computed_value": Decimal("0.0000"),
-                "stored_value": paid_dec.quantize(Decimal("0.0001")),
-                "variance": paid_dec.quantize(Decimal("0.0001")),
-                "severity": c_finding.severity,
-                "diagnostic_summary": c_finding.diagnostic_summary,
-                "tier": c_finding.repair_tier,
+                "stored_value": paid_dec,
+                "variance": paid_dec,
+                "severity": "HIGH",
+                "diagnostic_summary": f"invoices#{inv_id} is CANCELLED yet still retains paid_amount={paid_dec:.2f}",
             }
 
         # 3. Treasury & monetary anomalies (<= 0)
@@ -619,55 +771,55 @@ class ReviewQueueManager:
                 "variance": amt_dec,
                 "severity": tr.severity,
                 "diagnostic_summary": tr.diagnostic_summary,
-                "tier": tr.repair_tier,
             }
 
-        # 4. Numeric range & negative-margin financial violations (`SALE_BELOW_COST`, negative prices, etc.)
-        prod_sbc_ids = [
-            int(rv.record_id)
-            for rv in comp_report.range_violations
-            if rv.table_name == "products" and rv.issue_code == "SALE_BELOW_COST" and isinstance(rv.record_id, int)
-        ]
-        item_sbc_ids = [
-            int(rv.record_id)
-            for rv in comp_report.range_violations
-            if rv.table_name == "invoice_items" and rv.issue_code == "SALE_BELOW_COST" and isinstance(rv.record_id, int)
-        ]
-        prod_costs = _fetch_cost_prices(session, schema, "products", "cost_price", prod_sbc_ids)
-        item_costs = _fetch_cost_prices(session, schema, "invoice_items", "unit_cost_price", item_sbc_ids)
+        # 4. SALE_BELOW_COST (single-query detection + paired sale/cost capture)
+        for tbl_name, sale_col, cost_col in (
+            ("products", "sale_price", "cost_price"),
+            ("invoice_items", "unit_sale_price", "unit_cost_price"),
+        ):
+            for pk_str, sale_dec, cost_dec in _scan_sale_below_cost_once(
+                session, schema, meta, tbl_name, sale_col, cost_col, scan_errors
+            ):
+                staged[(tbl_name, pk_str, "SALE_BELOW_COST")] = {
+                    "table_name": tbl_name,
+                    "record_pk": pk_str,
+                    "check_code": "SALE_BELOW_COST",
+                    "computed_value": cost_dec,
+                    "stored_value": sale_dec,
+                    "variance": (sale_dec - cost_dec).quantize(Decimal("0.0001")),
+                    "severity": "MEDIUM",
+                    "diagnostic_summary": (
+                        f"{tbl_name}#{pk_str}.{sale_col}={sale_dec:.2f} violates {sale_col} >= {cost_col}"
+                    ),
+                }
 
+        # 5. Remaining numeric range violations (`NEGATIVE_COST_PRICE`, `NEGATIVE_SALE_PRICE`, etc.)
         for rv in comp_report.range_violations:
+            if rv.issue_code == "SALE_BELOW_COST":
+                continue
             pk = str(rv.record_id)
             key = (rv.table_name, pk, rv.issue_code)
             if key in staged:
                 continue
             stored_dec = Decimal(str(rv.observed_value)).quantize(Decimal("0.0001"))
-            if rv.issue_code == "SALE_BELOW_COST":
-                cost_map = prod_costs if rv.table_name == "products" else item_costs
-                rec_int = int(rv.record_id) if str(rv.record_id).isdigit() else -1
-                computed_dec = cost_map.get(rec_int, Decimal(0)).quantize(Decimal("0.0001"))
-                variance_dec = (stored_dec - computed_dec).quantize(Decimal("0.0001"))
-            else:
-                computed_dec = Decimal("0.0000")
-                variance_dec = stored_dec
             staged[key] = {
                 "table_name": rv.table_name,
                 "record_pk": pk,
                 "check_code": rv.issue_code,
-                "computed_value": computed_dec,
+                "computed_value": Decimal("0.0000"),
                 "stored_value": stored_dec,
-                "variance": variance_dec,
+                "variance": stored_dec,
                 "severity": rv.severity,
                 "diagnostic_summary": rv.diagnostic_summary,
-                "tier": rv.repair_tier,
             }
 
-        persisted_ids: list[int] = []
+        active_ids: list[int] = []
         for (tbl, pk, code), payload in sorted(staged.items()):
-            disc_key = f"{schema}:{tbl}:{pk}:{code}"
-            disc_id = self._upsert_discrepancy(
+            base_key = f"{schema}:{tbl}:{pk}:{code}"
+            disc_id, _ = self._persist_versioned_discrepancy(
                 session,
-                discrepancy_key=disc_key,
+                base_key=base_key,
                 source_schema=schema,
                 table_name=tbl,
                 record_pk=pk,
@@ -678,27 +830,32 @@ class ReviewQueueManager:
                 severity=payload["severity"],
                 diagnostic_summary=payload["diagnostic_summary"],
             )
-            persisted_ids.append(disc_id)
+            active_ids.append(disc_id)
         session.flush()
 
-        rows = (
-            session.execute(
-                text(
-                    "SELECT * FROM dq_audit.financial_discrepancies "
-                    "WHERE source_schema = :schema ORDER BY id"
-                ),
-                {"schema": schema},
+        if not active_ids:
+            records: list[FinancialDiscrepancyRecord] = []
+        else:
+            rows = (
+                session.execute(
+                    text(
+                        "SELECT * FROM dq_audit.financial_discrepancies "
+                        "WHERE id = ANY(:ids) ORDER BY id"
+                    ),
+                    {"ids": active_ids},
+                )
+                .mappings()
+                .all()
             )
-            .mappings()
-            .all()
-        )
+            records = [_row_to_discrepancy(r) for r in rows]
+
         metrics = {
             "arithmetic": len(ref_report.arithmetic_discrepancies),
-            "cancelled_payment": len(cancelled_paid_ids),
+            "cancelled_payment": len(cancelled_paid),
             "treasury": len(ref_report.treasury_amount_anomalies),
             "range_violations": len(comp_report.range_violations),
         }
-        return [_row_to_discrepancy(r) for r in rows], metrics
+        return records, metrics, scan_errors
 
     @log_execution("data_quality.review_queue")
     def flag_financial_discrepancies(
@@ -707,64 +864,75 @@ class ReviewQueueManager:
         *,
         tolerance: float = 0.01,
     ) -> list[FinancialDiscrepancyRecord]:
-        """Scan `source_schema` and persist all financial discrepancies to `dq_audit.financial_discrepancies`."""
-        with self._session_scope() as session:
-            records, _ = self._extract_and_persist_financial(
+        """Scan `source_schema` and persist financial discrepancies to `dq_audit.financial_discrepancies`."""
+        with self._session_scope(repeatable_read=True) as session:
+            records, _, _ = self._extract_and_persist_financial(
                 session, source_schema=source_schema, tolerance=tolerance
             )
             return records
 
-    @log_execution("data_quality.review_queue")
-    def capture_duplicate_clusters(
+    def _capture_duplicate_clusters_in_session(
         self,
-        source_schema: str = "staging",
+        session: Session,
         *,
-        threshold: float = 88.0,
-    ) -> list[DuplicateClusterRecord]:
-        """Scan duplicate clusters in `source_schema` and upsert into `dq_audit.duplicate_clusters`."""
+        source_schema: str,
+        threshold: float,
+    ) -> tuple[list[DuplicateClusterRecord], list[str]]:
         schema = validate_schema_name(source_schema)
-        with self._session_scope() as session:
-            dup_report = scan_schema_duplicates(
-                session=session, schema=schema, duplicate_threshold=threshold
-            )
+        dup_report = scan_schema_duplicates(
+            session=session, schema=schema, duplicate_threshold=threshold
+        )
 
-            # Map existing product-cluster AI suggestions (if P3-T04 populated ai_suggestions)
-            ai_rows = (
+        ai_rows = (
+            session.execute(
+                text(
+                    "SELECT id, prompt_hash, input_summary, suggestion_json, status "
+                    "FROM dq_audit.ai_suggestions ORDER BY id DESC"
+                )
+            )
+            .mappings()
+            .all()
+        )
+        ai_by_hash = {str(r["prompt_hash"]): r for r in ai_rows}
+
+        active_cluster_ids: list[int] = []
+        for cl in dup_report.duplicate_clusters:
+            tbl = cl.table_name or "unknown"
+            cluster_key = _stable_cluster_membership_key(schema, tbl, cl.column_name, cl.record_ids)
+            ai_id: int | None = None
+            ai_payload: dict[str, Any] | None = None
+
+            if tbl == "customers":
+                ai_payload = {
+                    "action": "FLAG_ONLY_HUMAN_REVIEW",
+                    "reason": "customer_records_never_auto_merged",
+                    "match_rule": cl.match_rule,
+                }
+            elif cl.canonical_key_hash in ai_by_hash:
+                ai_row = ai_by_hash[cl.canonical_key_hash]
+                ai_id = int(ai_row["id"])
+                ai_payload = _sanitize_ai_payload(ai_row["suggestion_json"], table_hint=tbl)
+            else:
+                ai_payload = {
+                    "action": "MANUAL_OR_AI_CLUSTER_ADJUDICATION",
+                    "match_rule": cl.match_rule,
+                    "recommended_tier": cl.repair_tier,
+                }
+
+            sim_score = Decimal(str(round(cl.similarity_score, 2)))
+            existing = (
                 session.execute(
                     text(
-                        "SELECT id, prompt_hash, input_summary, suggestion_json, status "
-                        "FROM dq_audit.ai_suggestions ORDER BY id DESC"
-                    )
+                        "SELECT id, review_status FROM dq_audit.duplicate_clusters "
+                        "WHERE cluster_key = :ck FOR UPDATE"
+                    ),
+                    {"ck": cluster_key},
                 )
                 .mappings()
-                .all()
+                .first()
             )
-            ai_by_hash = {str(r["prompt_hash"]): r for r in ai_rows}
-
-            for cl in dup_report.duplicate_clusters:
-                tbl = cl.table_name or "unknown"
-                cluster_key = f"{schema}:{tbl}:{cl.column_name}:{cl.cluster_id}"
-                ai_id: int | None = None
-                ai_payload: dict[str, Any] | None = None
-
-                if tbl == "customers":
-                    ai_payload = {
-                        "action": "FLAG_ONLY_HUMAN_REVIEW",
-                        "reason": "customer_records_never_auto_merged",
-                        "match_rule": cl.match_rule,
-                    }
-                elif cl.canonical_key_hash in ai_by_hash:
-                    ai_row = ai_by_hash[cl.canonical_key_hash]
-                    ai_id = int(ai_row["id"])
-                    ai_payload = _sanitize_ai_payload(ai_row["suggestion_json"], table_hint=tbl)
-                else:
-                    ai_payload = {
-                        "action": "MANUAL_OR_AI_CLUSTER_ADJUDICATION",
-                        "match_rule": cl.match_rule,
-                        "recommended_tier": cl.repair_tier,
-                    }
-
-                session.execute(
+            if existing is None:
+                cid = session.execute(
                     text(
                         "INSERT INTO dq_audit.duplicate_clusters ("
                         "  cluster_key, source_schema, table_name, column_name, "
@@ -774,12 +942,7 @@ class ReviewQueueManager:
                         "  :cluster_key, :source_schema, :table_name, :column_name, "
                         "  CAST(:member_pks AS jsonb), :member_count, :similarity_score, :match_rule, "
                         "  :canonical_key_hash, :ai_suggestion_id, CAST(:ai_suggestion_json AS jsonb), 'PENDING'"
-                        ") ON CONFLICT (cluster_key) DO UPDATE SET "
-                        "  member_pks = EXCLUDED.member_pks, "
-                        "  member_count = EXCLUDED.member_count, "
-                        "  similarity_score = EXCLUDED.similarity_score, "
-                        "  ai_suggestion_id = COALESCE(EXCLUDED.ai_suggestion_id, dq_audit.duplicate_clusters.ai_suggestion_id), "
-                        "  ai_suggestion_json = COALESCE(EXCLUDED.ai_suggestion_json, dq_audit.duplicate_clusters.ai_suggestion_json)"
+                        ") RETURNING id"
                     ),
                     {
                         "cluster_key": cluster_key,
@@ -788,33 +951,73 @@ class ReviewQueueManager:
                         "column_name": cl.column_name,
                         "member_pks": json.dumps(cl.record_ids, ensure_ascii=False),
                         "member_count": len(cl.record_ids),
-                        "similarity_score": Decimal(str(round(cl.similarity_score, 2))),
+                        "similarity_score": sim_score,
                         "match_rule": cl.match_rule,
                         "canonical_key_hash": cl.canonical_key_hash,
                         "ai_suggestion_id": ai_id,
-                        "ai_suggestion_json": json.dumps(ai_payload, ensure_ascii=False) if ai_payload else None,
+                        "ai_suggestion_json": json.dumps(ai_payload, ensure_ascii=False),
                     },
-                )
-            session.flush()
+                ).scalar_one()
+                active_cluster_ids.append(int(cid))
+            else:
+                cid = int(existing["id"])
+                # Preserve reviewed evidence immutably once cluster leaves PENDING
+                if existing["review_status"] == "PENDING":
+                    session.execute(
+                        text(
+                            "UPDATE dq_audit.duplicate_clusters "
+                            "SET similarity_score = :similarity_score, "
+                            "    match_rule = :match_rule, "
+                            "    ai_suggestion_id = COALESCE(:ai_suggestion_id, ai_suggestion_id), "
+                            "    ai_suggestion_json = :ai_suggestion_json "
+                            "WHERE id = :id"
+                        ),
+                        {
+                            "id": cid,
+                            "similarity_score": sim_score,
+                            "match_rule": cl.match_rule,
+                            "ai_suggestion_id": ai_id,
+                            "ai_suggestion_json": json.dumps(ai_payload, ensure_ascii=False),
+                        },
+                    )
+                active_cluster_ids.append(cid)
 
-            rows = (
-                session.execute(
-                    text(
-                        "SELECT * FROM dq_audit.duplicate_clusters "
-                        "WHERE source_schema = :schema ORDER BY id"
-                    ),
-                    {"schema": schema},
-                )
-                .mappings()
-                .all()
+        session.flush()
+        if not active_cluster_ids:
+            return [], list(dup_report.errors)
+
+        rows = (
+            session.execute(
+                text(
+                    "SELECT * FROM dq_audit.duplicate_clusters "
+                    "WHERE id = ANY(:ids) ORDER BY id"
+                ),
+                {"ids": active_cluster_ids},
             )
-            return [_row_to_cluster(r) for r in rows]
+            .mappings()
+            .all()
+        )
+        return [_row_to_cluster(r) for r in rows], list(dup_report.errors)
+
+    @log_execution("data_quality.review_queue")
+    def capture_duplicate_clusters(
+        self,
+        source_schema: str = "staging",
+        *,
+        threshold: float = 88.0,
+    ) -> list[DuplicateClusterRecord]:
+        """Scan duplicate clusters in `source_schema` and persist into `dq_audit.duplicate_clusters`."""
+        with self._session_scope(repeatable_read=True) as session:
+            clusters, _ = self._capture_duplicate_clusters_in_session(
+                session, source_schema=source_schema, threshold=threshold
+            )
+            return clusters
 
     def _upsert_queue_entry(
         self,
         session: Session,
         *,
-        queue_key: str,
+        base_queue_key: str,
         item_type: ReviewItemType,
         tier: ReviewTier,
         source_schema: str,
@@ -828,6 +1031,90 @@ class ReviewQueueManager:
         financial_discrepancy_id: int | None = None,
         duplicate_cluster_id: int | None = None,
     ) -> None:
+        """
+        Persist a review queue entry without overwriting evidence behind decided items.
+        """
+        existing = (
+            session.execute(
+                text(
+                    "SELECT id, queue_key, status, issue_code, payload_json "
+                    "FROM dq_audit.review_queue "
+                    "WHERE queue_key = :base_key OR queue_key LIKE :prefix "
+                    "ORDER BY id DESC FOR UPDATE"
+                ),
+                {"base_key": base_queue_key, "prefix": f"{base_queue_key}:v%"},
+            )
+            .mappings()
+            .all()
+        )
+        payload_serialized = json.dumps(payload_json, ensure_ascii=False)
+
+        if not existing:
+            session.execute(
+                text(
+                    "INSERT INTO dq_audit.review_queue ("
+                    "  queue_key, item_type, tier, source_schema, table_name, record_pk, "
+                    "  issue_code, severity, summary, payload_json, "
+                    "  ai_suggestion_id, financial_discrepancy_id, duplicate_cluster_id, status"
+                    ") VALUES ("
+                    "  :queue_key, :item_type, :tier, :source_schema, :table_name, :record_pk, "
+                    "  :issue_code, :severity, :summary, CAST(:payload_json AS jsonb), "
+                    "  :ai_suggestion_id, :financial_discrepancy_id, :duplicate_cluster_id, 'PENDING'"
+                    ")"
+                ),
+                {
+                    "queue_key": base_queue_key,
+                    "item_type": item_type,
+                    "tier": tier,
+                    "source_schema": source_schema,
+                    "table_name": table_name,
+                    "record_pk": record_pk,
+                    "issue_code": issue_code,
+                    "severity": severity,
+                    "summary": summary,
+                    "payload_json": payload_serialized,
+                    "ai_suggestion_id": ai_suggestion_id,
+                    "financial_discrepancy_id": financial_discrepancy_id,
+                    "duplicate_cluster_id": duplicate_cluster_id,
+                },
+            )
+            return
+
+        latest = existing[0]
+        if latest["status"] == "PENDING":
+            session.execute(
+                text(
+                    "UPDATE dq_audit.review_queue "
+                    "SET tier = :tier, severity = :severity, summary = :summary, "
+                    "    payload_json = CAST(:payload_json AS jsonb), "
+                    "    ai_suggestion_id = COALESCE(:ai_suggestion_id, ai_suggestion_id), "
+                    "    financial_discrepancy_id = COALESCE(:financial_discrepancy_id, financial_discrepancy_id), "
+                    "    duplicate_cluster_id = COALESCE(:duplicate_cluster_id, duplicate_cluster_id) "
+                    "WHERE id = :id"
+                ),
+                {
+                    "id": int(latest["id"]),
+                    "tier": tier,
+                    "severity": severity,
+                    "summary": summary,
+                    "payload_json": payload_serialized,
+                    "ai_suggestion_id": ai_suggestion_id,
+                    "financial_discrepancy_id": financial_discrepancy_id,
+                    "duplicate_cluster_id": duplicate_cluster_id,
+                },
+            )
+            return
+
+        # Decided row (APPROVED/REJECTED/DEFERRED): preserve if evidence unchanged; version if changed
+        old_payload = (
+            latest["payload_json"]
+            if isinstance(latest["payload_json"], dict)
+            else json.loads(latest["payload_json"] or "{}")
+        )
+        if str(latest["issue_code"]) == issue_code and old_payload == payload_json:
+            return
+
+        next_key = f"{base_queue_key}:v{len(existing) + 1}"
         session.execute(
             text(
                 "INSERT INTO dq_audit.review_queue ("
@@ -838,17 +1125,10 @@ class ReviewQueueManager:
                 "  :queue_key, :item_type, :tier, :source_schema, :table_name, :record_pk, "
                 "  :issue_code, :severity, :summary, CAST(:payload_json AS jsonb), "
                 "  :ai_suggestion_id, :financial_discrepancy_id, :duplicate_cluster_id, 'PENDING'"
-                ") ON CONFLICT (queue_key) DO UPDATE SET "
-                "  tier = EXCLUDED.tier, "
-                "  severity = EXCLUDED.severity, "
-                "  summary = EXCLUDED.summary, "
-                "  payload_json = EXCLUDED.payload_json, "
-                "  ai_suggestion_id = COALESCE(EXCLUDED.ai_suggestion_id, dq_audit.review_queue.ai_suggestion_id), "
-                "  financial_discrepancy_id = COALESCE(EXCLUDED.financial_discrepancy_id, dq_audit.review_queue.financial_discrepancy_id), "
-                "  duplicate_cluster_id = COALESCE(EXCLUDED.duplicate_cluster_id, dq_audit.review_queue.duplicate_cluster_id)"
+                ")"
             ),
             {
-                "queue_key": queue_key,
+                "queue_key": next_key,
                 "item_type": item_type,
                 "tier": tier,
                 "source_schema": source_schema,
@@ -857,7 +1137,7 @@ class ReviewQueueManager:
                 "issue_code": issue_code,
                 "severity": severity,
                 "summary": summary,
-                "payload_json": json.dumps(payload_json, ensure_ascii=False),
+                "payload_json": payload_serialized,
                 "ai_suggestion_id": ai_suggestion_id,
                 "financial_discrepancy_id": financial_discrepancy_id,
                 "duplicate_cluster_id": duplicate_cluster_id,
@@ -875,173 +1155,180 @@ class ReviewQueueManager:
     ) -> ReviewQueueSummary:
         """
         Populate `dq_audit.financial_discrepancies`, `dq_audit.duplicate_clusters`,
-        and `dq_audit.review_queue` from `source_schema` and `dq_audit.ai_suggestions`.
+        and `dq_audit.review_queue` atomically in a single transaction/savepoint.
         """
         schema = validate_schema_name(source_schema)
         with (
-            self._session_scope() as session,
+            self._session_scope(repeatable_read=True) as session,
             session.begin_nested() if self._external_session is not None else nullcontext(),
         ):
-                discrepancies, fin_metrics = self._extract_and_persist_financial(
-                    session, source_schema=schema, tolerance=tolerance
-                )
-                clusters = self.capture_duplicate_clusters(
-                    source_schema=schema, threshold=duplicate_threshold
-                )
+            discrepancies, fin_metrics, fin_errors = self._extract_and_persist_financial(
+                session, source_schema=schema, tolerance=tolerance
+            )
+            clusters, dup_errors = self._capture_duplicate_clusters_in_session(
+                session, source_schema=schema, threshold=duplicate_threshold
+            )
+            all_scan_errors = [*fin_errors, *dup_errors]
 
-                # 1. Enqueue financial discrepancies
-                for disc in discrepancies:
-                    self._upsert_queue_entry(
-                        session,
-                        queue_key=f"fin:{disc.discrepancy_key}",
-                        item_type="FINANCIAL_DISCREPANCY",
-                        tier="Tier 3 Human",
-                        source_schema=schema,
-                        table_name=disc.table_name,
-                        record_pk=disc.record_pk,
-                        issue_code=disc.check_code,
-                        severity=disc.severity,
-                        summary=disc.diagnostic_summary,
-                        payload_json={
-                            "computed_value": str(disc.computed_value) if disc.computed_value is not None else None,
-                            "stored_value": str(disc.stored_value) if disc.stored_value is not None else None,
-                            "variance": str(disc.variance),
-                        },
-                        financial_discrepancy_id=disc.id,
-                    )
-
-                # 2. Enqueue duplicate clusters
-                for cl in clusters:
-                    cl_tier: ReviewTier = "Tier 3 Human" if cl.table_name == "customers" else "Tier 2 AI-Assist"
-                    self._upsert_queue_entry(
-                        session,
-                        queue_key=f"dup:{cl.cluster_key}",
-                        item_type="DUPLICATE_CLUSTER",
-                        tier=cl_tier,
-                        source_schema=schema,
-                        table_name=cl.table_name,
-                        record_pk=",".join(str(x) for x in cl.member_pks),
-                        issue_code=f"DUPLICATE_CLUSTER_{cl.match_rule.upper()}",
-                        severity="MEDIUM",
-                        summary=(
-                            f"{cl.table_name}.{cl.column_name} cluster ({cl.member_count} members, "
-                            f"similarity={cl.similarity_score:.1f}%)"
-                        ),
-                        payload_json={
-                            "member_pks": cl.member_pks,
-                            "similarity_score": cl.similarity_score,
-                            "canonical_key_hash": cl.canonical_key_hash,
-                            "ai_suggestion": cl.ai_suggestion_json,
-                        },
-                        ai_suggestion_id=cl.ai_suggestion_id,
-                        duplicate_cluster_id=cl.id,
-                    )
-
-                # 3. Enqueue Tier-2 AI suggestions from `dq_audit.ai_suggestions`
-                ai_rows = (
-                    session.execute(
-                        text(
-                            "SELECT id, prompt_hash, input_summary, suggestion_json, validator_result, status "
-                            "FROM dq_audit.ai_suggestions ORDER BY id"
-                        )
-                    )
-                    .mappings()
-                    .all()
-                )
-                for ai_row in ai_rows:
-                    ai_status = str(ai_row["status"])
-                    ai_sev: SeverityLevel = (
-                        "HIGH" if "REJECTED" in ai_status else ("LOW" if ai_status == "ACCEPTED" else "MEDIUM")
-                    )
-                    self._upsert_queue_entry(
-                        session,
-                        queue_key=f"ai:{ai_row['prompt_hash']}",
-                        item_type="AI_SUGGESTION",
-                        tier="Tier 2 AI-Assist",
-                        source_schema=schema,
-                        table_name=None,
-                        record_pk=str(ai_row["id"]),
-                        issue_code=f"AI_SUGGESTION_{ai_status}",
-                        severity=ai_sev,
-                        summary=str(ai_row["input_summary"]),
-                        payload_json={
-                            "prompt_hash": str(ai_row["prompt_hash"]),
-                            "validator_result": str(ai_row["validator_result"]),
-                            "ai_status": ai_status,
-                            "suggestion": _sanitize_ai_payload(ai_row["suggestion_json"]),
-                        },
-                        ai_suggestion_id=int(ai_row["id"]),
-                    )
-
-                # 4. Enqueue `staging` records flagged `TIER3_REVIEW` (if present in `source_schema`)
-                tier3_count = 0
-                if include_tier3_staging:
-                    meta = inspect_schema(schema=schema, session=session)
-                    q_schema = quote_ident(schema)
-                    for tbl_name, t_meta in sorted(meta.tables.items()):
-                        col_names = {c.name for c in t_meta.columns}
-                        if not {"_dq_status", "_dq_flags"} <= col_names:
-                            continue
-                        pk_cols = resolve_row_key_columns(t_meta)
-                        if not pk_cols:
-                            continue
-                        q_tbl = quote_ident(tbl_name)
-                        q_pk = quote_ident(pk_cols[0])
-                        flagged_rows = (
-                            session.execute(
-                                text(
-                                    f"SELECT {q_pk} AS pk_val, _dq_flags FROM {q_schema}.{q_tbl} "
-                                    "WHERE _dq_status = 'TIER3_REVIEW' ORDER BY 1"
-                                )
-                            )
-                            .mappings()
-                            .all()
-                        )
-                        for r in flagged_rows:
-                            pk_str = str(r["pk_val"])
-                            flags_str = str(r["_dq_flags"] or "TIER3_REVIEW")
-                            self._upsert_queue_entry(
-                                session,
-                                queue_key=f"tier3:{schema}:{tbl_name}:{pk_str}",
-                                item_type="TIER3_RECORD",
-                                tier="Tier 3 Human",
-                                source_schema=schema,
-                                table_name=tbl_name,
-                                record_pk=pk_str,
-                                issue_code=flags_str.split(",")[0].strip() or "TIER3_REVIEW",
-                                severity="MEDIUM",
-                                summary=f"{schema}.{tbl_name}#{pk_str} requires Tier 3 human review ({flags_str})",
-                                payload_json={"flags": flags_str},
-                            )
-                            tier3_count += 1
-
-                session.flush()
-
-                # Summarize persisted rows
-                queue_rows = (
-                    session.execute(
-                        text("SELECT status, item_type, tier FROM dq_audit.review_queue ORDER BY id")
-                    )
-                    .mappings()
-                    .all()
-                )
-                fin_code_ctr = Counter(d.check_code for d in discrepancies)
-                return ReviewQueueSummary(
+            # 1. Enqueue financial discrepancies (financial_discrepancies locked before review_queue)
+            for disc in discrepancies:
+                self._upsert_queue_entry(
+                    session,
+                    base_queue_key=f"fin:{disc.discrepancy_key}",
+                    item_type="FINANCIAL_DISCREPANCY",
+                    tier="Tier 3 Human",
                     source_schema=schema,
-                    financial_discrepancies_total=len(discrepancies),
-                    arithmetic_discrepancies_count=fin_metrics["arithmetic"],
-                    cancelled_payment_count=fin_metrics["cancelled_payment"],
-                    treasury_anomalies_count=fin_metrics["treasury"],
-                    range_violations_count=fin_metrics["range_violations"],
-                    duplicate_clusters_total=len(clusters),
-                    ai_suggestions_queued=len(ai_rows),
-                    tier3_records_queued=tier3_count,
-                    review_queue_total=len(queue_rows),
-                    counts_by_status=dict(sorted(Counter(str(r["status"]) for r in queue_rows).items())),
-                    counts_by_item_type=dict(sorted(Counter(str(r["item_type"]) for r in queue_rows).items())),
-                    counts_by_tier=dict(sorted(Counter(str(r["tier"]) for r in queue_rows).items())),
-                    financial_counts_by_code=dict(sorted(fin_code_ctr.items())),
+                    table_name=disc.table_name,
+                    record_pk=disc.record_pk,
+                    issue_code=disc.check_code,
+                    severity=disc.severity,
+                    summary=disc.diagnostic_summary,
+                    payload_json={
+                        "computed_value": str(disc.computed_value) if disc.computed_value is not None else None,
+                        "stored_value": str(disc.stored_value) if disc.stored_value is not None else None,
+                        "variance": str(disc.variance),
+                    },
+                    financial_discrepancy_id=disc.id,
                 )
+
+            # 2. Enqueue duplicate clusters
+            for cl in clusters:
+                cl_tier: ReviewTier = "Tier 3 Human" if cl.table_name == "customers" else "Tier 2 AI-Assist"
+                self._upsert_queue_entry(
+                    session,
+                    base_queue_key=f"dup:{cl.cluster_key}",
+                    item_type="DUPLICATE_CLUSTER",
+                    tier=cl_tier,
+                    source_schema=schema,
+                    table_name=cl.table_name,
+                    record_pk=",".join(str(x) for x in cl.member_pks),
+                    issue_code=f"DUPLICATE_CLUSTER_{cl.match_rule.upper()}",
+                    severity="MEDIUM",
+                    summary=(
+                        f"{cl.table_name}.{cl.column_name} cluster ({cl.member_count} members, "
+                        f"similarity={cl.similarity_score:.1f}%)"
+                    ),
+                    payload_json={
+                        "member_pks": cl.member_pks,
+                        "similarity_score": cl.similarity_score,
+                        "canonical_key_hash": cl.canonical_key_hash,
+                        "ai_suggestion": cl.ai_suggestion_json,
+                    },
+                    ai_suggestion_id=cl.ai_suggestion_id,
+                    duplicate_cluster_id=cl.id,
+                )
+
+            # 3. Enqueue schema-scoped Tier-2 AI suggestions worklist items
+            ai_rows = (
+                session.execute(
+                    text(
+                        "SELECT id, prompt_hash, input_summary, suggestion_json, validator_result, status "
+                        "FROM dq_audit.ai_suggestions ORDER BY id"
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            for ai_row in ai_rows:
+                ai_status = str(ai_row["status"])
+                ai_sev: SeverityLevel = (
+                    "HIGH" if "REJECTED" in ai_status else ("LOW" if ai_status == "ACCEPTED" else "MEDIUM")
+                )
+                self._upsert_queue_entry(
+                    session,
+                    base_queue_key=f"ai:{schema}:{ai_row['prompt_hash']}",
+                    item_type="AI_SUGGESTION",
+                    tier="Tier 2 AI-Assist",
+                    source_schema=schema,
+                    table_name=None,
+                    record_pk=str(ai_row["id"]),
+                    issue_code=f"AI_SUGGESTION_{ai_status}",
+                    severity=ai_sev,
+                    summary=str(ai_row["input_summary"]),
+                    payload_json={
+                        "prompt_hash": str(ai_row["prompt_hash"]),
+                        "validator_result": str(ai_row["validator_result"]),
+                        "ai_status": ai_status,
+                        "suggestion": _sanitize_ai_payload(ai_row["suggestion_json"]),
+                    },
+                    ai_suggestion_id=int(ai_row["id"]),
+                )
+
+            # 4. Enqueue `staging` records flagged `TIER3_REVIEW` using full primary keys
+            tier3_count = 0
+            if include_tier3_staging:
+                meta = inspect_schema(schema=schema, session=session)
+                q_schema = quote_ident(schema)
+                for tbl_name, t_meta in sorted(meta.tables.items()):
+                    col_names = {c.name for c in t_meta.columns}
+                    if not {"_dq_status", "_dq_flags"} <= col_names:
+                        continue
+                    pk_cols = resolve_row_key_columns(t_meta)
+                    if not pk_cols:
+                        continue
+                    q_tbl = quote_ident(tbl_name)
+                    pk_select = ", ".join(quote_ident(c) for c in pk_cols)
+                    order_sql = ", ".join(quote_ident(c) for c in pk_cols)
+                    flagged_rows = (
+                        session.execute(
+                            text(
+                                f"SELECT {pk_select}, _dq_flags FROM {q_schema}.{q_tbl} "
+                                f"WHERE _dq_status = 'TIER3_REVIEW' ORDER BY {order_sql}"
+                            )
+                        )
+                        .mappings()
+                        .all()
+                    )
+                    for idx, r in enumerate(flagged_rows, start=1):
+                        pk_str = str(extract_record_id(r, pk_cols, idx))
+                        flags_str = str(r["_dq_flags"] or "TIER3_REVIEW")
+                        self._upsert_queue_entry(
+                            session,
+                            base_queue_key=f"tier3:{schema}:{tbl_name}:{pk_str}",
+                            item_type="TIER3_RECORD",
+                            tier="Tier 3 Human",
+                            source_schema=schema,
+                            table_name=tbl_name,
+                            record_pk=pk_str,
+                            issue_code=flags_str.split(",")[0].strip() or "TIER3_REVIEW",
+                            severity="MEDIUM",
+                            summary=f"{schema}.{tbl_name}#{pk_str} requires Tier 3 human review ({flags_str})",
+                            payload_json={"flags": flags_str},
+                        )
+                        tier3_count += 1
+
+            session.flush()
+
+            # Summarize strictly for `source_schema`
+            queue_rows = (
+                session.execute(
+                    text(
+                        "SELECT status, item_type, tier FROM dq_audit.review_queue "
+                        "WHERE source_schema = :schema ORDER BY id"
+                    ),
+                    {"schema": schema},
+                )
+                .mappings()
+                .all()
+            )
+            fin_code_ctr = Counter(d.check_code for d in discrepancies)
+            return ReviewQueueSummary(
+                source_schema=schema,
+                financial_discrepancies_total=len(discrepancies),
+                arithmetic_discrepancies_count=fin_metrics["arithmetic"],
+                cancelled_payment_count=fin_metrics["cancelled_payment"],
+                treasury_anomalies_count=fin_metrics["treasury"],
+                range_violations_count=fin_metrics["range_violations"],
+                duplicate_clusters_total=len(clusters),
+                ai_suggestions_queued=len(ai_rows),
+                tier3_records_queued=tier3_count,
+                review_queue_total=len(queue_rows),
+                counts_by_status=dict(sorted(Counter(str(r["status"]) for r in queue_rows).items())),
+                counts_by_item_type=dict(sorted(Counter(str(r["item_type"]) for r in queue_rows).items())),
+                counts_by_tier=dict(sorted(Counter(str(r["tier"]) for r in queue_rows).items())),
+                financial_counts_by_code=dict(sorted(fin_code_ctr.items())),
+                scan_errors=all_scan_errors,
+            )
 
     def list_review_items(
         self,
@@ -1085,113 +1372,182 @@ class ReviewQueueManager:
         queue_id: int | None = None,
         *,
         queue_key: str | None = None,
+        source_schema: str | None = None,
         status: ReviewStatus,
         reviewed_by: str,
         rationale: str | None = None,
     ) -> ReviewQueueItem:
         """
-        Approve, reject, or defer a review queue item, validating state transitions,
-        recording `reviewed_by`, `rationale`, and `reviewed_at`, and syncing linked tables.
+        Approve, reject, or defer a review queue item, enforcing:
+        - ID + key (+ optional source_schema) consistency
+        - Canonical lock order (`financial_discrepancies` -> `duplicate_clusters` -> `review_queue`)
+        - Exact transition rules + reviewer & rationale attribution without inheriting old rationale
         """
         if queue_id is None and not queue_key:
             raise ValueError("Provide either `queue_id` or `queue_key` to decide a review item.")
         reviewer = _validate_reviewer(reviewed_by)
         clean_rationale = _validate_optional_text(rationale, "rationale")
+        expected_schema = validate_schema_name(source_schema) if source_schema is not None else None
 
         with (
             self._session_scope() as session,
             session.begin_nested() if self._external_session is not None else nullcontext(),
         ):
-                where_clause = "id = :qid" if queue_id is not None else "queue_key = :qkey"
-                row = (
+            where_clause = "id = :qid" if queue_id is not None else "queue_key = :qkey"
+            ref_row = (
+                session.execute(
+                    text(
+                        f"SELECT id, queue_key, source_schema, financial_discrepancy_id, duplicate_cluster_id "
+                        f"FROM dq_audit.review_queue WHERE {where_clause}"
+                    ),
+                    {"qid": queue_id, "qkey": queue_key},
+                )
+                .mappings()
+                .first()
+            )
+            if ref_row is None:
+                ident = f"id={queue_id}" if queue_id is not None else f"queue_key={queue_key!r}"
+                raise LookupError(f"Review queue item not found: {ident}")
+
+            if queue_id is not None and queue_key is not None and str(ref_row["queue_key"]) != queue_key:
+                raise ValueError(
+                    f"Review item identity mismatch: id={queue_id} has queue_key={ref_row['queue_key']!r}, "
+                    f"expected {queue_key!r}."
+                )
+            if expected_schema is not None and str(ref_row["source_schema"]) != expected_schema:
+                raise ValueError(
+                    f"Review item schema mismatch: expected {expected_schema!r}, "
+                    f"got {ref_row['source_schema']!r}."
+                )
+
+            # Lock linked entity rows BEFORE review_queue to match populate_review_queue lock hierarchy
+            fin_id = (
+                int(ref_row["financial_discrepancy_id"])
+                if ref_row["financial_discrepancy_id"] is not None
+                else None
+            )
+            dup_id = (
+                int(ref_row["duplicate_cluster_id"])
+                if ref_row["duplicate_cluster_id"] is not None
+                else None
+            )
+            fin_row = None
+            if fin_id is not None:
+                fin_row = (
                     session.execute(
-                        text(f"SELECT * FROM dq_audit.review_queue WHERE {where_clause} FOR UPDATE"),
-                        {"qid": queue_id, "qkey": queue_key},
+                        text("SELECT id, status FROM dq_audit.financial_discrepancies WHERE id = :fid FOR UPDATE"),
+                        {"fid": fin_id},
                     )
                     .mappings()
                     .first()
                 )
-                if row is None:
-                    ident = f"id={queue_id}" if queue_id is not None else f"queue_key={queue_key!r}"
-                    raise LookupError(f"Review queue item not found: {ident}")
+            if dup_id is not None:
+                session.execute(
+                    text("SELECT id FROM dq_audit.duplicate_clusters WHERE id = :cid FOR UPDATE"),
+                    {"cid": dup_id},
+                ).first()
 
-                validate_review_transition(str(row["status"]), status)
-
-                updated = (
-                    session.execute(
-                        text(
-                            "UPDATE dq_audit.review_queue "
-                            "SET status = :status, reviewed_by = :reviewed_by, "
-                            "    rationale = COALESCE(:rationale, rationale), "
-                            "    reviewed_at = NOW() "
-                            "WHERE id = :id "
-                            "RETURNING *"
-                        ),
-                        {
-                            "id": int(row["id"]),
-                            "status": status,
-                            "reviewed_by": reviewer,
-                            "rationale": clean_rationale,
-                        },
-                    )
-                    .mappings()
-                    .one()
+            row = (
+                session.execute(
+                    text("SELECT * FROM dq_audit.review_queue WHERE id = :qid FOR UPDATE"),
+                    {"qid": int(ref_row["id"])},
+                )
+                .mappings()
+                .one()
+            )
+            if queue_key is not None and str(row["queue_key"]) != queue_key:
+                raise ValueError(
+                    f"Review item identity mismatch: id={row['id']} has queue_key={row['queue_key']!r}, "
+                    f"expected {queue_key!r}."
+                )
+            if expected_schema is not None and str(row["source_schema"]) != expected_schema:
+                raise ValueError(
+                    f"Review item schema mismatch: expected {expected_schema!r}, "
+                    f"got {row['source_schema']!r}."
                 )
 
-                # Propagate review audit metadata to linked `dq_audit` entities
-                if row["ai_suggestion_id"] is not None:
-                    session.execute(
-                        text(
-                            "UPDATE dq_audit.ai_suggestions "
-                            "SET reviewed_by = :reviewed_by, reviewed_at = NOW() "
-                            "WHERE id = :aid"
-                        ),
-                        {"reviewed_by": reviewer, "aid": int(row["ai_suggestion_id"])},
-                    )
+            validate_review_transition(str(row["status"]), status)
 
-                if row["duplicate_cluster_id"] is not None:
-                    session.execute(
-                        text(
-                            "UPDATE dq_audit.duplicate_clusters "
-                            "SET review_status = :status, reviewed_by = :reviewed_by, "
-                            "    review_rationale = COALESCE(:rationale, review_rationale), "
-                            "    reviewed_at = NOW() "
-                            "WHERE id = :cid"
-                        ),
-                        {
-                            "status": status,
-                            "reviewed_by": reviewer,
-                            "rationale": clean_rationale,
-                            "cid": int(row["duplicate_cluster_id"]),
-                        },
-                    )
+            updated = (
+                session.execute(
+                    text(
+                        "UPDATE dq_audit.review_queue "
+                        "SET status = :status, reviewed_by = :reviewed_by, "
+                        "    rationale = :rationale, "
+                        "    reviewed_at = NOW() "
+                        "WHERE id = :id "
+                        "RETURNING *"
+                    ),
+                    {
+                        "id": int(row["id"]),
+                        "status": status,
+                        "reviewed_by": reviewer,
+                        "rationale": clean_rationale,
+                    },
+                )
+                .mappings()
+                .one()
+            )
 
-                if row["financial_discrepancy_id"] is not None and status in {"APPROVED", "REJECTED"}:
-                    fin_status: DiscrepancyStatus = "RESOLVED" if status == "APPROVED" else "EXPLAINED"
+            if row["ai_suggestion_id"] is not None:
+                session.execute(
+                    text(
+                        "UPDATE dq_audit.ai_suggestions "
+                        "SET reviewed_by = :reviewed_by, reviewed_at = NOW() "
+                        "WHERE id = :aid"
+                    ),
+                    {"reviewed_by": reviewer, "aid": int(row["ai_suggestion_id"])},
+                )
+
+            if dup_id is not None:
+                session.execute(
+                    text(
+                        "UPDATE dq_audit.duplicate_clusters "
+                        "SET review_status = :status, reviewed_by = :reviewed_by, "
+                        "    review_rationale = :rationale, "
+                        "    reviewed_at = NOW() "
+                        "WHERE id = :cid"
+                    ),
+                    {
+                        "status": status,
+                        "reviewed_by": reviewer,
+                        "rationale": clean_rationale,
+                        "cid": dup_id,
+                    },
+                )
+
+            if fin_id is not None and fin_row is not None and status in {"APPROVED", "REJECTED"}:
+                cur_fin = str(fin_row["status"])
+                if status == "APPROVED" and cur_fin in {"OPEN", "EXPLAINED"}:
                     session.execute(
                         text(
                             "UPDATE dq_audit.financial_discrepancies "
-                            "SET status = :fin_status, resolved_by = :reviewed_by, "
-                            "    resolution_note = COALESCE(:rationale, resolution_note), "
-                            "    resolved_at = NOW() "
-                            "WHERE id = :fid AND status <> 'RESOLVED'"
+                            "SET status = 'RESOLVED', resolved_by = :reviewed_by, "
+                            "    resolution_note = :rationale, resolved_at = NOW() "
+                            "WHERE id = :fid"
                         ),
-                        {
-                            "fin_status": fin_status,
-                            "reviewed_by": reviewer,
-                            "rationale": clean_rationale,
-                            "fid": int(row["financial_discrepancy_id"]),
-                        },
+                        {"reviewed_by": reviewer, "rationale": clean_rationale, "fid": fin_id},
+                    )
+                elif status == "REJECTED" and cur_fin == "OPEN":
+                    # Only transition OPEN -> EXPLAINED; never re-explain an existing EXPLAINED/RESOLVED row
+                    session.execute(
+                        text(
+                            "UPDATE dq_audit.financial_discrepancies "
+                            "SET status = 'EXPLAINED', resolved_by = :reviewed_by, "
+                            "    resolution_note = :rationale, resolved_at = NOW() "
+                            "WHERE id = :fid"
+                        ),
+                        {"reviewed_by": reviewer, "rationale": clean_rationale, "fid": fin_id},
                     )
 
-                session.flush()
-                logger.info(
-                    "Review item decided: id=%d status=%s reviewed_by=%s",
-                    int(updated["id"]),
-                    status,
-                    reviewer,
-                )
-                return _row_to_queue_item(updated)
+            session.flush()
+            logger.info(
+                "Review item decided: id=%d status=%s reviewed_by=%s",
+                int(updated["id"]),
+                status,
+                reviewer,
+            )
+            return _row_to_queue_item(updated)
 
     def resolve_financial_discrepancy(
         self,
@@ -1209,40 +1565,40 @@ class ReviewQueueManager:
             self._session_scope() as session,
             session.begin_nested() if self._external_session is not None else nullcontext(),
         ):
-                row = (
-                    session.execute(
-                        text("SELECT * FROM dq_audit.financial_discrepancies WHERE id = :id FOR UPDATE"),
-                        {"id": discrepancy_id},
-                    )
-                    .mappings()
-                    .first()
+            row = (
+                session.execute(
+                    text("SELECT * FROM dq_audit.financial_discrepancies WHERE id = :id FOR UPDATE"),
+                    {"id": discrepancy_id},
                 )
-                if row is None:
-                    raise LookupError(f"Financial discrepancy not found: id={discrepancy_id}")
+                .mappings()
+                .first()
+            )
+            if row is None:
+                raise LookupError(f"Financial discrepancy not found: id={discrepancy_id}")
 
-                validate_discrepancy_transition(str(row["status"]), status)
-                updated = (
-                    session.execute(
-                        text(
-                            "UPDATE dq_audit.financial_discrepancies "
-                            "SET status = :status, resolved_by = :resolved_by, "
-                            "    resolution_note = COALESCE(:note, resolution_note), "
-                            "    resolved_at = NOW() "
-                            "WHERE id = :id "
-                            "RETURNING *"
-                        ),
-                        {
-                            "id": discrepancy_id,
-                            "status": status,
-                            "resolved_by": resolver,
-                            "note": clean_note,
-                        },
-                    )
-                    .mappings()
-                    .one()
+            validate_discrepancy_transition(str(row["status"]), status)
+            updated = (
+                session.execute(
+                    text(
+                        "UPDATE dq_audit.financial_discrepancies "
+                        "SET status = :status, resolved_by = :resolved_by, "
+                        "    resolution_note = :note, "
+                        "    resolved_at = NOW() "
+                        "WHERE id = :id "
+                        "RETURNING *"
+                    ),
+                    {
+                        "id": discrepancy_id,
+                        "status": status,
+                        "resolved_by": resolver,
+                        "note": clean_note,
+                    },
                 )
-                session.flush()
-                return _row_to_discrepancy(updated)
+                .mappings()
+                .one()
+            )
+            session.flush()
+            return _row_to_discrepancy(updated)
 
     def export_decisions(
         self,
@@ -1290,8 +1646,8 @@ class ReviewQueueManager:
         stop_on_error: bool = True,
     ) -> DecisionImportResult:
         """
-        Import human review decisions from JSON (`[{"queue_id"|"queue_key", "status", "reviewed_by", "rationale"}]`
-        or `{"decisions": [...]}`). Skips entries whose `status == "PENDING"` when `reviewed_by` is omitted.
+        Import human review decisions from JSON atomically when `stop_on_error=True`,
+        or isolate per-entry errors under `stop_on_error=False`.
         """
         raw_text = Path(in_path).resolve().read_text(encoding="utf-8")
         parsed = json.loads(raw_text)
@@ -1303,45 +1659,56 @@ class ReviewQueueManager:
         skipped = 0
         errors: list[str] = []
 
-        with self._session_scope() as session:
-            # Ensure all imported decisions participate atomically when `stop_on_error=True`
+        with (
+            self._session_scope() as session,
+            session.begin_nested()
+            if (stop_on_error and self._external_session is not None)
+            else nullcontext(),
+        ):
             mgr = ReviewQueueManager(session=session, ensure_schema=False)
             for idx, entry in enumerate(entries, start=1):
-                if not isinstance(entry, dict):
-                    msg = f"Entry #{idx}: expected JSON object"
-                    if stop_on_error:
-                        raise ValueError(msg)
-                    errors.append(msg)
-                    continue
-
-                entry_status = entry.get("status")
-                entry_reviewer = entry.get("reviewed_by") or default_reviewer
-                if entry_status == "PENDING" and not entry.get("reviewed_by"):
-                    skipped += 1
-                    continue
-                if entry_status not in VALID_REVIEW_STATUSES:
-                    msg = f"Entry #{idx}: invalid status {entry_status!r}"
-                    if stop_on_error:
-                        raise ValueError(msg)
-                    errors.append(msg)
-                    continue
-                if not entry_reviewer or not str(entry_reviewer).strip():
-                    msg = f"Entry #{idx}: missing reviewed_by"
-                    if stop_on_error:
-                        raise ValueError(msg)
-                    errors.append(msg)
-                    continue
-
                 try:
+                    if not isinstance(entry, dict):
+                        raise TypeError("expected JSON object")
+
+                    raw_status = entry.get("status")
+                    raw_reviewer = entry.get("reviewed_by")
+                    if raw_status == "PENDING" and raw_reviewer is None:
+                        skipped += 1
+                        continue
+
+                    if not isinstance(raw_status, str) or raw_status not in VALID_REVIEW_STATUSES:
+                        raise ValueError(f"invalid status {raw_status!r}")
+
+                    effective_reviewer = raw_reviewer if raw_reviewer is not None else default_reviewer
+                    reviewer = _validate_reviewer(effective_reviewer)
+
+                    raw_qid = entry.get("queue_id")
+                    if raw_qid is None:
+                        qid: int | None = None
+                    elif isinstance(raw_qid, bool) or not isinstance(raw_qid, (int, str)):
+                        raise TypeError(f"invalid queue_id type: {type(raw_qid).__name__}")
+                    else:
+                        qid = int(raw_qid)
+
+                    raw_qkey = entry.get("queue_key")
+                    if raw_qkey is not None and not isinstance(raw_qkey, str):
+                        raise TypeError(f"invalid queue_key type: {type(raw_qkey).__name__}")
+
+                    raw_schema = entry.get("source_schema")
+                    if raw_schema is not None and not isinstance(raw_schema, str):
+                        raise TypeError(f"invalid source_schema type: {type(raw_schema).__name__}")
+
                     mgr.decide_review_item(
-                        queue_id=int(entry["queue_id"]) if entry.get("queue_id") is not None else None,
-                        queue_key=str(entry["queue_key"]) if entry.get("queue_key") else None,
-                        status=entry_status,
-                        reviewed_by=str(entry_reviewer),
+                        queue_id=qid,
+                        queue_key=raw_qkey or None,
+                        source_schema=raw_schema,
+                        status=raw_status,  # type: ignore[arg-type]
+                        reviewed_by=reviewer,
                         rationale=entry.get("rationale"),
                     )
                     applied += 1
-                except (ValueError, LookupError) as exc:
+                except (ValueError, TypeError, LookupError) as exc:
                     msg = f"Entry #{idx}: {exc}"
                     if stop_on_error:
                         raise
@@ -1379,6 +1746,7 @@ def decide_review_item(
     queue_id: int | None = None,
     *,
     queue_key: str | None = None,
+    source_schema: str | None = None,
     status: ReviewStatus,
     reviewed_by: str,
     rationale: str | None = None,
@@ -1388,6 +1756,7 @@ def decide_review_item(
     return ReviewQueueManager(session=session).decide_review_item(
         queue_id=queue_id,
         queue_key=queue_key,
+        source_schema=source_schema,
         status=status,
         reviewed_by=reviewed_by,
         rationale=rationale,
@@ -1423,6 +1792,7 @@ def _cli_main() -> int:
     p_dec = sub.add_parser("decide", help="Approve, reject, or defer a single review item.")
     p_dec.add_argument("--id", type=int, default=None, help="Review queue numeric ID")
     p_dec.add_argument("--queue-key", default=None, help="Review queue deterministic key")
+    p_dec.add_argument("--schema", default=None, help="Optional expected source_schema guard")
     p_dec.add_argument("--status", required=True, choices=["APPROVED", "REJECTED", "DEFERRED", "PENDING"])
     p_dec.add_argument("--reviewer", required=True, help="Human reviewer identifier")
     p_dec.add_argument("--rationale", default=None, help="Decision rationale")
@@ -1435,6 +1805,9 @@ def _cli_main() -> int:
             validate_schema_name(args.schema)
             summary = mgr.populate_review_queue(source_schema=args.schema, tolerance=args.tolerance)
             atomic_write_text(Path(args.json_out).resolve(), summary.model_dump_json(indent=2))
+            if summary.scan_errors:
+                logger.error("Populate completed with scan errors: %s", summary.scan_errors)
+                return 1
             return 0
 
         if args.command == "export":
@@ -1458,6 +1831,7 @@ def _cli_main() -> int:
             item = mgr.decide_review_item(
                 queue_id=args.id,
                 queue_key=args.queue_key,
+                source_schema=args.schema,
                 status=args.status,
                 reviewed_by=args.reviewer,
                 rationale=args.rationale,

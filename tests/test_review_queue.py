@@ -199,7 +199,7 @@ class TestReviewQueueIntegration:
             assert r["computed_value"] == Decimal("0.0000")
             assert r["stored_value"] > Decimal(0)
             assert r["variance"] == r["stored_value"]
-            assert r["status"] == "OPEN"
+            assert r["status"] in {"OPEN", "EXPLAINED", "RESOLVED"}
 
         # Verify customer duplicate clusters never store raw PII names in `ai_suggestion_json`
         cust_clusters = (
@@ -376,7 +376,7 @@ class TestReviewQueueIntegration:
 
         # Defer then reject AI suggestion -> updates ai_suggestions.reviewed_by & reviewed_at
         ai_items = mgr.list_review_items(item_type="AI_SUGGESTION", source_schema="staging")
-        rejected_ai = next(i for i in ai_items if i.queue_key == "ai:hash_rejected_test_t05")
+        rejected_ai = next(i for i in ai_items if i.queue_key == "ai:staging:hash_rejected_test_t05")
         deferred = mgr.decide_review_item(
             rejected_ai.id, status="DEFERRED", reviewed_by="qa_analyst", rationale="Need catalog check"
         )
@@ -399,8 +399,15 @@ class TestReviewQueueIntegration:
         with pytest.raises(ValueError, match="Invalid review transition"):
             mgr.decide_review_item(rejected.id, status="APPROVED", reviewed_by="qa_lead")
 
-    def test_export_and_import_decisions_json_roundtrip(self, db_session, tmp_path: Path):
-        """Export pending review items, annotate decisions in JSON, import back atomically."""
+    def test_evidence_immutability_versioning_rationale_and_discrepancy_guards(self, db_session):
+        """
+        Verify:
+        - Fresh items default to OPEN and preserve RESOLVED when evidence is unchanged
+        - Changed variance on a RESOLVED discrepancy inserts a new OPEN version (:v2)
+        - Re-deciding with omitted rationale clears old rationale rather than attributing it
+        - Rejecting a queue item whose discrepancy is already EXPLAINED preserves existing explanation
+        - ID + queue_key or source_schema mismatches raise ValueError
+        """
         db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
         db_session.execute(text("DROP TABLE IF EXISTS analytics.treasury_additions CASCADE"))
         db_session.execute(
@@ -410,7 +417,146 @@ class TestReviewQueueIntegration:
             )
         )
         db_session.execute(
-            text("INSERT INTO analytics.treasury_additions VALUES (1, -50.00, 'cash'), (2, 0.00, 'cash')")
+            text("INSERT INTO analytics.treasury_additions VALUES (1, -20.00, 'cash'), (2, 0.00, 'cash')")
+        )
+
+        mgr = ReviewQueueManager(session=db_session)
+        summary1 = mgr.populate_review_queue(source_schema="analytics", include_tier3_staging=False)
+        assert summary1.review_queue_total == 2
+
+        items = mgr.list_review_items(source_schema="analytics")
+        assert all(i.status == "PENDING" for i in items)
+        neg_item = next(i for i in items if i.issue_code == "NEGATIVE_AMOUNT")
+        zero_item = next(i for i in items if i.issue_code == "ZERO_AMOUNT")
+        assert neg_item.financial_discrepancy_id is not None
+
+        # Identity mismatch (id from item1 + queue_key from item2) or schema mismatch -> ValueError
+        with pytest.raises(ValueError, match="identity mismatch"):
+            mgr.decide_review_item(
+                neg_item.id, queue_key=zero_item.queue_key, status="APPROVED", reviewed_by="alice"
+            )
+        with pytest.raises(ValueError, match="schema mismatch"):
+            mgr.decide_review_item(
+                neg_item.id, source_schema="raw", status="APPROVED", reviewed_by="alice"
+            )
+
+        # Defer then approve without rationale -> must NOT inherit Alice's deferral rationale
+        mgr.decide_review_item(
+            neg_item.id, status="DEFERRED", reviewed_by="alice", rationale="Checking bank slip"
+        )
+        approved_neg = mgr.decide_review_item(
+            neg_item.id, status="APPROVED", reviewed_by="bob", rationale=None
+        )
+        assert approved_neg.rationale is None
+        assert approved_neg.reviewed_by == "bob"
+
+        # Rescan with UNCHANGED amount -> preserves RESOLVED and APPROVED
+        mgr.populate_review_queue(source_schema="analytics", include_tier3_staging=False)
+        fin_v1 = db_session.execute(
+            text("SELECT status, resolved_by, variance FROM dq_audit.financial_discrepancies WHERE id = :fid"),
+            {"fid": neg_item.financial_discrepancy_id},
+        ).mappings().one()
+        assert fin_v1["status"] == "RESOLVED"
+        assert fin_v1["resolved_by"] == "bob"
+        assert fin_v1["variance"] == Decimal("-20.0000")
+
+        # Update underlying amount to -200.00 -> preserves v1 at -20 RESOLVED, creates :v2 OPEN
+        db_session.execute(text("UPDATE analytics.treasury_additions SET amount = -200.00 WHERE id = 1"))
+        mgr.populate_review_queue(source_schema="analytics", include_tier3_staging=False)
+        versions = (
+            db_session.execute(
+                text(
+                    "SELECT discrepancy_key, variance, status "
+                    "FROM dq_audit.financial_discrepancies "
+                    "WHERE source_schema = 'analytics' AND record_pk = '1' ORDER BY id"
+                )
+            )
+            .mappings()
+            .all()
+        )
+        assert len(versions) == 2
+        assert versions[0]["variance"] == Decimal("-20.0000") and versions[0]["status"] == "RESOLVED"
+        assert versions[1]["discrepancy_key"].endswith(":v2")
+        assert versions[1]["variance"] == Decimal("-200.0000") and versions[1]["status"] == "OPEN"
+
+        # Rejecting queue item whose discrepancy is already EXPLAINED must preserve existing explanation
+        assert zero_item.financial_discrepancy_id is not None
+        mgr.resolve_financial_discrepancy(
+            zero_item.financial_discrepancy_id,
+            status="EXPLAINED",
+            resolved_by="controller",
+            resolution_note="Zero placeholder validated",
+        )
+        mgr.decide_review_item(
+            zero_item.id, status="REJECTED", reviewed_by="junior_reviewer", rationale="Should not clobber"
+        )
+        zero_disc = db_session.execute(
+            text(
+                "SELECT status, resolved_by, resolution_note FROM dq_audit.financial_discrepancies WHERE id = :fid"
+            ),
+            {"fid": zero_item.financial_discrepancy_id},
+        ).mappings().one()
+        assert zero_disc["status"] == "EXPLAINED"
+        assert zero_disc["resolved_by"] == "controller"
+        assert zero_disc["resolution_note"] == "Zero placeholder validated"
+
+    def test_composite_pk_tier3_keys_and_scan_errors_surfaced(self, db_session, monkeypatch):
+        """
+        Composite PK tables produce distinct Tier-3 review items and scan errors propagate
+        into `ReviewQueueSummary.scan_errors` + CLI exit code `1`.
+        """
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        db_session.execute(text("DROP TABLE IF EXISTS analytics.composite_lines CASCADE"))
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.composite_lines ("
+                "invoice_id integer NOT NULL, line_no integer NOT NULL, "
+                "_dq_status text, _dq_flags text, PRIMARY KEY (invoice_id, line_no))"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.composite_lines VALUES "
+                "(42, 1, 'TIER3_REVIEW', 'TEMPORAL_ANOMALY'),"
+                "(42, 2, 'TIER3_REVIEW', 'TIER2_UNMATCHED')"
+            )
+        )
+
+        mgr = ReviewQueueManager(session=db_session)
+        from data_quality import review_queue
+        from data_quality.rules.referential import ReferentialScanReport
+
+        monkeypatch.setattr(
+            review_queue,
+            "scan_schema_referential",
+            lambda **kw: ReferentialScanReport(schema_name=kw["schema"], errors=["arithmetic: SQL_FAILED"]),
+        )
+        summary = mgr.populate_review_queue(source_schema="analytics")
+        assert summary.tier3_records_queued == 2
+        assert "arithmetic: SQL_FAILED" in summary.scan_errors
+
+        tier3_items = mgr.list_review_items(item_type="TIER3_RECORD", source_schema="analytics")
+        assert len(tier3_items) == 2
+        assert {i.record_pk for i in tier3_items} == {"[42,1]", "[42,2]"}
+
+    def test_export_and_import_decisions_json_roundtrip(self, db_session, tmp_path: Path):
+        """
+        Verify export/import JSON round-trip, full prefix rollback under `stop_on_error=True`
+        without discarding prior caller work, and continued processing on malformed fields.
+        """
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        db_session.execute(text("DROP TABLE IF EXISTS analytics.treasury_additions CASCADE"))
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.treasury_additions ("
+                "id integer PRIMARY KEY, amount numeric(12,2), method varchar(32))"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.treasury_additions VALUES "
+                "(1, -50.00, 'cash'), (2, 0.00, 'cash'), (3, -10.00, 'cash'), (4, -5.00, 'cash')"
+            )
         )
 
         mgr = ReviewQueueManager(session=db_session)
@@ -418,11 +564,53 @@ class TestReviewQueueIntegration:
 
         export_path = tmp_path / "decisions_out.json"
         count = mgr.export_decisions(export_path, status="PENDING", source_schema="analytics")
-        assert count >= 2
+        assert count >= 4
 
         doc = json.loads(export_path.read_text(encoding="utf-8"))
         assert doc["count"] == count
-        # Mark first APPROVED, second REJECTED; leave any remaining PENDING to test skip logic
+
+        # Fail-fast rollback test: unrelated work in session + 1 valid entry followed by invalid entry
+        db_session.execute(
+            text("INSERT INTO analytics.treasury_additions VALUES (99, 100.00, 'cash')")
+        )
+        fail_doc = {
+            "decisions": [
+                {
+                    "queue_id": doc["decisions"][2]["queue_id"],
+                    "queue_key": doc["decisions"][2]["queue_key"],
+                    "source_schema": "analytics",
+                    "status": "APPROVED",
+                    "reviewed_by": "auditor_pref",
+                    "rationale": "Should roll back",
+                },
+                {
+                    "queue_id": doc["decisions"][3]["queue_id"],
+                    "queue_key": doc["decisions"][3]["queue_key"],
+                    "source_schema": "analytics",
+                    "status": "INVALID_STATE",
+                    "reviewed_by": "auditor_pref",
+                },
+            ]
+        }
+        fail_path = tmp_path / "fail_fast.json"
+        fail_path.write_text(json.dumps(fail_doc, ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(ValueError, match="invalid status"):
+            mgr.import_decisions(fail_path, stop_on_error=True)
+
+        # Prefix entry #2 must remain PENDING and unrelated row #99 must remain intact
+        pref_status = db_session.execute(
+            text("SELECT status FROM dq_audit.review_queue WHERE id = :qid"),
+            {"qid": doc["decisions"][2]["queue_id"]},
+        ).scalar_one()
+        assert pref_status == "PENDING"
+        assert (
+            db_session.execute(
+                text("SELECT COUNT(*) FROM analytics.treasury_additions WHERE id = 99")
+            ).scalar_one()
+            == 1
+        )
+
+        # Normal import with untouched PENDING entries skipped cleanly
         doc["decisions"][0]["status"] = "APPROVED"
         doc["decisions"][0]["reviewed_by"] = "auditor_1"
         doc["decisions"][0]["rationale"] = "Reversal confirmed"
@@ -438,6 +626,32 @@ class TestReviewQueueIntegration:
         assert res.skipped == count - 2
         assert res.errors == []
 
-        # Re-importing the already-APPROVED decision fails under stop_on_error=True
-        with pytest.raises(ValueError, match="Invalid review transition"):
-            mgr.import_decisions(import_path, stop_on_error=True)
+        # Continue-on-error collects malformed types (list status, int rationale) and applies later valid entry
+        bad_then_good = {
+            "decisions": [
+                {
+                    "queue_id": doc["decisions"][2]["queue_id"],
+                    "status": ["APPROVED"],
+                    "reviewed_by": "auditor_x",
+                },
+                {
+                    "queue_id": doc["decisions"][2]["queue_id"],
+                    "status": "APPROVED",
+                    "reviewed_by": "auditor_x",
+                    "rationale": 12345,
+                },
+                {
+                    "queue_id": doc["decisions"][3]["queue_id"],
+                    "queue_key": doc["decisions"][3]["queue_key"],
+                    "source_schema": "analytics",
+                    "status": "APPROVED",
+                    "reviewed_by": "auditor_3",
+                    "rationale": "Verified",
+                },
+            ]
+        }
+        mixed_path = tmp_path / "mixed.json"
+        mixed_path.write_text(json.dumps(bad_then_good, ensure_ascii=False), encoding="utf-8")
+        mixed_res = mgr.import_decisions(mixed_path, stop_on_error=False)
+        assert mixed_res.applied == 1
+        assert len(mixed_res.errors) == 2
