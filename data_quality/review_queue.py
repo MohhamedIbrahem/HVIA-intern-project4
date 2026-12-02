@@ -654,7 +654,7 @@ class ReviewQueueManager:
         existing = (
             session.execute(
                 text(
-                    "SELECT id, discrepancy_key, computed_value, stored_value, variance, status "
+                    "SELECT id, discrepancy_key, computed_value, stored_value, variance, status, resolved_at "
                     "FROM dq_audit.financial_discrepancies "
                     "WHERE base_key = :base_key "
                     "ORDER BY id DESC FOR UPDATE"
@@ -700,18 +700,19 @@ class ReviewQueueManager:
         latest_id = int(latest["id"])
         latest_key = str(latest["discrepancy_key"])
 
-        has_non_pending_queue = (
+        has_reviewed_queue = (
             session.execute(
                 text(
                     "SELECT 1 FROM dq_audit.review_queue "
-                    "WHERE financial_discrepancy_id = :fid AND status <> 'PENDING' LIMIT 1"
+                    "WHERE financial_discrepancy_id = :fid "
+                    "AND (status <> 'PENDING' OR reviewed_at IS NOT NULL) LIMIT 1"
                 ),
                 {"fid": latest_id},
             ).scalar()
             is not None
         )
 
-        if latest["status"] == "OPEN" and not has_non_pending_queue:
+        if latest["status"] == "OPEN" and latest["resolved_at"] is None and not has_reviewed_queue:
             session.execute(
                 text(
                     "UPDATE dq_audit.financial_discrepancies "
@@ -921,7 +922,10 @@ class ReviewQueueManager:
         Scan `source_schema` and persist financial discrepancies to `dq_audit.financial_discrepancies`.
         Raises `IncompleteScanError` if any underlying probe fails so errors are never masked as clean.
         """
-        with self._session_scope(repeatable_read=True) as session:
+        with (
+            self._session_scope(repeatable_read=True) as session,
+            session.begin_nested() if self._external_session is not None else nullcontext(),
+        ):
             records, _, scan_errors = self._extract_and_persist_financial(
                 session, source_schema=source_schema, tolerance=tolerance
             )
@@ -984,7 +988,7 @@ class ReviewQueueManager:
             existing = (
                 session.execute(
                     text(
-                        "SELECT id, cluster_key, review_status, similarity_score, match_rule, ai_suggestion_json "
+                        "SELECT id, cluster_key, review_status, reviewed_at, similarity_score, match_rule, ai_suggestion_json "
                         "FROM dq_audit.duplicate_clusters "
                         "WHERE base_key = :bk ORDER BY id DESC FOR UPDATE"
                     ),
@@ -1025,7 +1029,18 @@ class ReviewQueueManager:
             else:
                 latest = existing[0]
                 cid = int(latest["id"])
-                if latest["review_status"] == "PENDING":
+                has_reviewed_queue = (
+                    session.execute(
+                        text(
+                            "SELECT 1 FROM dq_audit.review_queue "
+                            "WHERE duplicate_cluster_id = :cid "
+                            "AND (status <> 'PENDING' OR reviewed_at IS NOT NULL) LIMIT 1"
+                        ),
+                        {"cid": cid},
+                    ).scalar()
+                    is not None
+                )
+                if latest["review_status"] == "PENDING" and latest["reviewed_at"] is None and not has_reviewed_queue:
                     session.execute(
                         text(
                             "UPDATE dq_audit.duplicate_clusters "
@@ -1041,6 +1056,34 @@ class ReviewQueueManager:
                             "match_rule": cl.match_rule,
                             "ai_suggestion_id": ai_id,
                             "ai_suggestion_json": json.dumps(ai_payload, ensure_ascii=False),
+                        },
+                    )
+                    # Keep any linked unreviewed PENDING queue row consistent on standalone rescans
+                    session.execute(
+                        text(
+                            "UPDATE dq_audit.review_queue "
+                            "SET issue_code = :issue_code, summary = :summary, "
+                            "    payload_json = CAST(:payload_json AS jsonb), "
+                            "    ai_suggestion_id = COALESCE(:ai_suggestion_id, ai_suggestion_id) "
+                            "WHERE duplicate_cluster_id = :cid AND status = 'PENDING' AND reviewed_at IS NULL"
+                        ),
+                        {
+                            "cid": cid,
+                            "issue_code": f"DUPLICATE_CLUSTER_{cl.match_rule.upper()}",
+                            "summary": (
+                                f"{tbl}.{cl.column_name} cluster ({len(cl.record_ids)} members, "
+                                f"similarity={float(sim_score):.1f}%)"
+                            ),
+                            "payload_json": json.dumps(
+                                {
+                                    "member_pks": cl.record_ids,
+                                    "similarity_score": float(sim_score),
+                                    "canonical_key_hash": cl.canonical_key_hash,
+                                    "ai_suggestion": ai_payload,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            "ai_suggestion_id": ai_id,
                         },
                     )
                     active_cluster_ids.append(cid)
@@ -1114,7 +1157,10 @@ class ReviewQueueManager:
         Scan duplicate clusters in `source_schema` and persist into `dq_audit.duplicate_clusters`.
         Raises `IncompleteScanError` if the duplicate scan encounters errors.
         """
-        with self._session_scope(repeatable_read=True) as session:
+        with (
+            self._session_scope(repeatable_read=True) as session,
+            session.begin_nested() if self._external_session is not None else nullcontext(),
+        ):
             clusters, scan_errors = self._capture_duplicate_clusters_in_session(
                 session, source_schema=source_schema, threshold=threshold
             )
@@ -1149,7 +1195,7 @@ class ReviewQueueManager:
         existing = (
             session.execute(
                 text(
-                    "SELECT id, queue_key, status, issue_code, payload_json "
+                    "SELECT id, queue_key, status, reviewed_at, issue_code, payload_json "
                     "FROM dq_audit.review_queue "
                     "WHERE base_key = :base_key "
                     "ORDER BY id DESC FOR UPDATE"
@@ -1194,7 +1240,7 @@ class ReviewQueueManager:
             return
 
         latest = existing[0]
-        if latest["status"] == "PENDING":
+        if latest["status"] == "PENDING" and latest["reviewed_at"] is None:
             session.execute(
                 text(
                     "UPDATE dq_audit.review_queue "

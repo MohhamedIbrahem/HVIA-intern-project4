@@ -182,14 +182,14 @@ class TestReviewQueueIntegration:
         assert summary.duplicate_clusters_total == 110
         assert summary.review_queue_total >= 223  # 113 financial + 110 duplicates (+ any existing ai_suggestions)
 
-        # Verify CANCELLED_WITH_POSITIVE_PAYMENT computed/stored/variance persisted accurately
+        # Verify latest active CANCELLED_WITH_POSITIVE_PAYMENT rows (exclude superseded versions)
         cancelled_rows = (
             db_session.execute(
                 text(
-                    "SELECT table_name, record_pk, computed_value, stored_value, variance, status "
+                    "SELECT DISTINCT ON (base_key) table_name, record_pk, computed_value, stored_value, variance, status "
                     "FROM dq_audit.financial_discrepancies "
                     "WHERE source_schema = 'raw' AND check_code = 'CANCELLED_WITH_POSITIVE_PAYMENT' "
-                    "ORDER BY record_pk"
+                    "ORDER BY base_key, id DESC"
                 )
             )
             .mappings()
@@ -202,13 +202,14 @@ class TestReviewQueueIntegration:
             assert r["variance"] == r["stored_value"]
             assert r["status"] in {"OPEN", "EXPLAINED", "RESOLVED"}
 
-        # Verify customer duplicate clusters never store raw PII names in `ai_suggestion_json`
+        # Verify latest active customer duplicate clusters never store raw PII names in `ai_suggestion_json`
         cust_clusters = (
             db_session.execute(
                 text(
-                    "SELECT member_pks, ai_suggestion_json "
+                    "SELECT DISTINCT ON (base_key) member_pks, ai_suggestion_json "
                     "FROM dq_audit.duplicate_clusters "
-                    "WHERE source_schema = 'raw' AND table_name = 'customers'"
+                    "WHERE source_schema = 'raw' AND table_name = 'customers' "
+                    "ORDER BY base_key, id DESC"
                 )
             )
             .mappings()
@@ -824,3 +825,126 @@ class TestReviewQueueIntegration:
         # Stale import rejected because item2 evidence changed (-50 -> -500)
         with pytest.raises(ValueError, match="Evidence changed since export"):
             mgr.import_decisions(stale_import, stop_on_error=True)
+
+    def test_reopened_deferred_evidence_standalone_rollback_and_cluster_sync(
+        self, db_session, monkeypatch, tmp_path: Path
+    ):
+        """
+        Verify:
+        - `[21]` Reopening a DEFERRED discrepancy (`DEFERRED -> PENDING`) keeps `reviewed_at` so a
+          later changed scan creates `:v2` instead of overwriting the deferred evidence.
+        - `[22]` Partial standalone scan failures on caller-owned sessions roll back partial writes.
+        - `[23]` Standalone `capture_duplicate_clusters()` refreshes linked pending `review_queue`
+          evidence so stale exported revisions fail import.
+        """
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        for tbl in ("treasury_additions", "products"):
+            db_session.execute(text(f"DROP TABLE IF EXISTS analytics.{tbl} CASCADE"))
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.treasury_additions ("
+                "id integer PRIMARY KEY, amount numeric(12,2), method varchar(32))"
+            )
+        )
+        db_session.execute(text("INSERT INTO analytics.treasury_additions VALUES (1, -20.00, 'cash')"))
+        db_session.execute(text("CREATE TABLE analytics.products (id integer PRIMARY KEY, name varchar(120))"))
+        db_session.execute(text("INSERT INTO analytics.products VALUES (10, 'عرض 6 قطع'), (11, 'عرض ست قطع')"))
+
+        mgr = ReviewQueueManager(session=db_session)
+        mgr.populate_review_queue(source_schema="analytics", include_tier3_staging=False)
+
+        # [21] Defer then reopen (`DEFERRED -> PENDING`) at -20, then rescan at -200 -> preserves -20 and adds :v2
+        fin_item = next(
+            i for i in mgr.list_review_items(item_type="FINANCIAL_DISCREPANCY", source_schema="analytics")
+        )
+        mgr.decide_review_item(fin_item.id, status="DEFERRED", reviewed_by="alice", rationale="Need receipt")
+        reopened = mgr.decide_review_item(
+            fin_item.id, status="PENDING", reviewed_by="alice", rationale="Reopened"
+        )
+        assert reopened.status == "PENDING" and reopened.reviewed_at is not None
+
+        db_session.execute(text("UPDATE analytics.treasury_additions SET amount = -200.00 WHERE id = 1"))
+        mgr.populate_review_queue(source_schema="analytics", include_tier3_staging=False)
+        fin_versions = (
+            db_session.execute(
+                text(
+                    "SELECT discrepancy_key, variance FROM dq_audit.financial_discrepancies "
+                    "WHERE source_schema = 'analytics' AND record_pk = '1' ORDER BY id"
+                )
+            )
+            .mappings()
+            .all()
+        )
+        assert len(fin_versions) == 2
+        assert fin_versions[0]["variance"] == Decimal("-20.0000")
+        assert fin_versions[1]["discrepancy_key"].endswith(":v2") and fin_versions[1]["variance"] == Decimal("-200.0000")
+
+        # [23] Export pending duplicate cluster BEFORE standalone capture updates score 90 -> 97
+        dup_item = next(
+            i for i in mgr.list_review_items(item_type="DUPLICATE_CLUSTER", source_schema="analytics")
+        )
+        exp = tmp_path / "dup_export.json"
+        mgr.export_decisions(exp, item_type="DUPLICATE_CLUSTER", source_schema="analytics")
+        dup_doc = json.loads(exp.read_text(encoding="utf-8"))
+        dup_entry = next(e for e in dup_doc["decisions"] if e["queue_id"] == dup_item.id)
+        dup_entry["status"] = "APPROVED"
+        dup_entry["reviewed_by"] = "bob"
+        imp = tmp_path / "dup_import.json"
+        imp.write_text(json.dumps({"decisions": [dup_entry]}), encoding="utf-8")
+
+        from data_quality import review_queue
+        from data_quality.rules.completeness import CompletenessScanReport
+        from data_quality.rules.duplicates import DuplicateCluster, DuplicateScanReport
+
+        monkeypatch.setattr(
+            review_queue,
+            "scan_schema_duplicates",
+            lambda **kw: DuplicateScanReport(
+                schema_name=kw["schema"],
+                duplicate_threshold=88.0,
+                catalog_match_threshold=85.0,
+                duplicate_clusters=[
+                    DuplicateCluster(
+                        cluster_id="products_1",
+                        table_name="products",
+                        column_name="name",
+                        record_ids=[10, 11],
+                        similarity_score=97.0,
+                        match_rule="fuzzy_arabic_token_sort",
+                        repair_tier="Tier 2 AI-Assist",
+                        canonical_key_hash="abc123",
+                        diagnostic_summary="standalone score update",
+                    )
+                ],
+            ),
+        )
+        mgr.capture_duplicate_clusters(source_schema="analytics")
+        with pytest.raises(ValueError, match="Evidence changed since export"):
+            mgr.import_decisions(imp, stop_on_error=True)
+
+        # [22] Partial standalone scan rollback on caller-owned session preserves prior caller writes
+        db_session.execute(text("INSERT INTO analytics.treasury_additions VALUES (77, 100.00, 'cash')"))
+        db_session.execute(text("INSERT INTO analytics.treasury_additions VALUES (88, -88.00, 'cash')"))
+        monkeypatch.setattr(
+            review_queue,
+            "scan_schema_completeness",
+            lambda **kw: CompletenessScanReport(schema_name=kw["schema"], errors=["range: SQL_FAILED"]),
+        )
+        with pytest.raises(IncompleteScanError, match="range: SQL_FAILED"):
+            mgr.flag_financial_discrepancies(source_schema="analytics")
+
+        assert (
+            db_session.execute(
+                text(
+                    "SELECT COUNT(*) FROM dq_audit.financial_discrepancies "
+                    "WHERE source_schema = 'analytics' AND record_pk = '88'"
+                )
+            ).scalar_one()
+            == 0
+        )
+        assert (
+            db_session.execute(
+                text("SELECT COUNT(*) FROM analytics.treasury_additions WHERE id = 77")
+            ).scalar_one()
+            == 1
+        )
