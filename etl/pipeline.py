@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ai.advisor import AIAdvisor
@@ -183,13 +182,18 @@ def run_etl_pipeline(
     etl_bid = batch_id or f"etl_{uuid.uuid4().hex[:16]}"
     t_pipeline = time.monotonic()
 
-    def _run_with_session(active_session: Session) -> ETLPipelineReport:
+    def _run_with_session(
+        active_session: Session,
+        *,
+        start_batch_in_session: bool,
+    ) -> ETLPipelineReport:
         checkpoints: list[CheckpointResult] = []
         repairer = RepairLogger(session=active_session, executed_by=executed_by)
-        repairer.start_batch(
-            batch_id=etl_bid,
-            notes=f"P3-T06 ETL ({src} -> {stg} -> {ana})",
-        )
+        if start_batch_in_session:
+            repairer.start_batch(
+                batch_id=etl_bid,
+                notes=f"P3-T06 ETL ({src} -> {stg} -> {ana})",
+            )
 
         raw_before: ExtractManifest | None = None
         staging_data = None
@@ -383,29 +387,32 @@ def run_etl_pipeline(
                 raw_unmodified=True,
             )
         except Exception:
-            try:
-                if session is not None:
+            if session is not None:
+                try:
                     with active_session.begin_nested():
                         repairer.complete_batch(etl_bid, status="FAILED")
-                else:
-                    # On failure, caller context manager rolls back admin_session; record FAILED independently
-                    with get_session() as err_sess:
-                        exists = err_sess.execute(
-                            text("SELECT 1 FROM dq_audit.repair_batches WHERE batch_id = :bid"),
-                            {"bid": etl_bid},
-                        ).scalar()
-                        if exists:
-                            RepairLogger(session=err_sess, ensure_schema=False).complete_batch(
-                                etl_bid, status="FAILED"
-                            )
-            except Exception:
-                logger.exception("Failed to mark ETL batch %s as FAILED", etl_bid)
+                except Exception:
+                    logger.exception("Failed to mark ETL batch %s as FAILED", etl_bid)
             raise
 
     if session is not None:
-        return _run_with_session(session)
-    with get_session() as admin_session:
-        return _run_with_session(admin_session)
+        return _run_with_session(session, start_batch_in_session=True)
+
+    # Standalone mode: commit RUNNING batch row before work transaction, and mark FAILED
+    # in a fresh independent session after admin_session rolls back on exception.
+    RepairLogger(session=None, executed_by=executed_by).start_batch(
+        batch_id=etl_bid,
+        notes=f"P3-T06 ETL ({src} -> {stg} -> {ana})",
+    )
+    try:
+        with get_session() as admin_session:
+            return _run_with_session(admin_session, start_batch_in_session=False)
+    except Exception:
+        try:
+            RepairLogger(session=None, ensure_schema=False).complete_batch(etl_bid, status="FAILED")
+        except Exception:
+            logger.exception("Failed to mark ETL batch %s as FAILED", etl_bid)
+        raise
 
 
 # ---------------------------------------------------------------------------

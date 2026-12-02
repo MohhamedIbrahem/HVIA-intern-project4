@@ -118,6 +118,32 @@ def _json_safe_cell(val: Any) -> Any:
     return str(val)
 
 
+def _sortable_cell(val: Any) -> tuple[int, Any]:
+    """Return a total-ordered, None-safe sort key for deterministic PK-less row sorting."""
+    if val is None:
+        return (0, "")
+    if isinstance(val, bool):
+        return (1, int(val))
+    if isinstance(val, (int, float, Decimal)):
+        try:
+            dec = Decimal(str(val))
+            if dec.is_finite():
+                return (2, dec)
+        except ArithmeticError:
+            pass
+        return (7, str(val))
+    if isinstance(val, datetime):
+        norm = val.astimezone(UTC) if val.tzinfo is not None else val.replace(tzinfo=UTC)
+        return (3, norm.isoformat())
+    if isinstance(val, date):
+        return (4, val.isoformat())
+    if isinstance(val, str):
+        return (5, val)
+    if isinstance(val, (list, dict)):
+        return (6, json.dumps(val, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+    return (7, str(val))
+
+
 def _hash_table_rows(
     columns: Sequence[str],
     rows: Sequence[dict[str, Any]],
@@ -217,7 +243,7 @@ def _extract_in_session(
         raw_rows = session.execute(text(f"SELECT * FROM {q_schema}.{q_tbl}{order_sql}")).mappings().all()
         materialized = [dict(r) for r in raw_rows]
         if not pk_cols and materialized:
-            materialized.sort(key=lambda r: [_json_safe_cell(r.get(c)) for c in sorted(col_names)])
+            materialized.sort(key=lambda r: [_sortable_cell(r.get(c)) for c in sorted(col_names)])
 
         digest = _hash_table_rows(col_names, materialized, exclude_columns=exclude_columns)
         cnt = len(materialized)

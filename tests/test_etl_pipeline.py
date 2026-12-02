@@ -19,18 +19,36 @@ Integration tests (`-m integration`, savepoint-isolated `db_session`):
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from ai.advisor import AIAdvisor
 from ai.client import OllamaClient
+from db.connection import get_engine
+from db.inspector import ColumnMetadata, SchemaMetadata, TableMetadata
+from etl import extract as etl_extract
 from etl import load as etl_load
-from etl.extract import ExtractManifest, TableChecksum, verify_source_integrity
-from etl.load import ANALYTICS_TABLE_ORDER, load_analytics_schema
+from etl import pipeline as etl_pipeline
+from etl.extract import (
+    ExtractManifest,
+    TableChecksum,
+    _sortable_cell,
+    extract_schema_tables,
+    verify_source_integrity,
+)
+from etl.load import (
+    ANALYTICS_TABLE_ORDER,
+    _grant_readonly_select,
+    _insert_table_rows,
+    build_analytics_ddl,
+    load_analytics_schema,
+)
 from etl.pipeline import _cli_main, run_etl_pipeline
 from etl.transform import (
     MARGIN_BAND_HIGH,
@@ -75,23 +93,32 @@ class TestETLPipelineUnit:
         assert compute_is_valid_order("NEW", True) is False
 
     @pytest.mark.parametrize(
-        ("sale", "cost", "qty", "expected_band", "expected_pct"),
+        ("sale", "cost", "qty", "expected_band", "expected_pct", "expected_unit_margin", "expected_margin_amt"),
         [
-            (Decimal("100.00"), Decimal("60.00"), Decimal(2), MARGIN_BAND_HIGH, Decimal("0.400000")),
-            (Decimal("100.00"), Decimal("60.01"), Decimal(1), MARGIN_BAND_NORMAL, Decimal("0.399900")),
-            (Decimal("100.00"), Decimal("80.00"), Decimal(1), MARGIN_BAND_NORMAL, Decimal("0.200000")),
-            (Decimal("100.00"), Decimal("80.01"), Decimal(1), MARGIN_BAND_LOW, Decimal("0.199900")),
-            (Decimal("0.00"), Decimal("50.00"), Decimal(3), MARGIN_BAND_INVALID, None),
-            (Decimal("-10.00"), Decimal("5.00"), Decimal(1), MARGIN_BAND_INVALID, None),
-            (None, Decimal("5.00"), Decimal(1), MARGIN_BAND_INVALID, None),
+            (Decimal("100.00"), Decimal("60.00"), Decimal(2), MARGIN_BAND_HIGH, Decimal("0.400000"), Decimal("40.00"), Decimal("80.00")),
+            (Decimal("100.00"), Decimal("60.01"), Decimal(1), MARGIN_BAND_NORMAL, Decimal("0.399900"), Decimal("39.99"), Decimal("39.99")),
+            (Decimal("100.00"), Decimal("80.00"), Decimal(1), MARGIN_BAND_NORMAL, Decimal("0.200000"), Decimal("20.00"), Decimal("20.00")),
+            (Decimal("100.00"), Decimal("80.01"), Decimal(1), MARGIN_BAND_LOW, Decimal("0.199900"), Decimal("19.99"), Decimal("19.99")),
+            (Decimal("0.00"), Decimal("50.00"), Decimal(3), MARGIN_BAND_INVALID, None, Decimal("-50.00"), Decimal("-150.00")),
+            (Decimal("-10.00"), Decimal("5.00"), Decimal(1), MARGIN_BAND_INVALID, None, Decimal("-15.00"), Decimal("-15.00")),
+            (None, Decimal("5.00"), Decimal(1), MARGIN_BAND_INVALID, None, Decimal("0.00"), Decimal("0.00")),
         ],
     )
     def test_compute_margin_metrics_boundaries(
-        self, sale, cost, qty, expected_band, expected_pct
+        self,
+        sale,
+        cost,
+        qty,
+        expected_band,
+        expected_pct,
+        expected_unit_margin,
+        expected_margin_amt,
     ):
         m = compute_margin_metrics(sale, cost, qty)
         assert m.margin_band == expected_band
         assert m.margin_pct == expected_pct
+        assert m.unit_margin == expected_unit_margin
+        assert m.margin_amount == expected_margin_amt
 
     def test_classify_treasury_direction(self):
         assert classify_treasury_direction("treasury_additions") == "IN"
@@ -138,6 +165,140 @@ class TestETLPipelineUnit:
         m2 = m1.model_copy(update={"schema_checksum_sha256": "bbb"})
         with pytest.raises(RuntimeError, match="IMMUTABILITY VIOLATION"):
             verify_source_integrity(m1, m2)
+
+    def test_extract_pkless_table_handles_none_and_mixed_values(self, monkeypatch):
+        sample_cols = [
+            ColumnMetadata(
+                name="label",
+                ordinal_position=1,
+                data_type="text",
+                formatted_type="text",
+                udt_name="text",
+                is_nullable=True,
+            ),
+            ColumnMetadata(
+                name="seq",
+                ordinal_position=2,
+                data_type="integer",
+                formatted_type="integer",
+                udt_name="int4",
+                is_nullable=True,
+            ),
+        ]
+        meta = SchemaMetadata(
+            schema_name="staging",
+            tables={
+                "pkless_notes": TableMetadata(
+                    name="pkless_notes",
+                    columns=sample_cols,
+                    primary_key=[],
+                )
+            },
+        )
+        rows_order_a = [
+            {"label": "beta", "seq": 2},
+            {"label": None, "seq": 10},
+            {"label": "alpha", "seq": None},
+        ]
+        rows_order_b = list(reversed(rows_order_a))
+
+        def _make_session(rows):
+            sess = MagicMock()
+            sess.execute.return_value.mappings.return_value.all.return_value = rows
+            return sess
+
+        monkeypatch.setattr(etl_extract, "inspect_schema", lambda schema, session=None: meta)
+        monkeypatch.setattr(etl_extract, "_compute_financial_totals", lambda session, schema, meta: {})
+
+        ds_a = extract_schema_tables(schema="staging", session=_make_session(rows_order_a))
+        ds_b = extract_schema_tables(schema="staging", session=_make_session(rows_order_b))
+
+        assert ds_a.manifest.tables["pkless_notes"].content_sha256 == ds_b.manifest.tables["pkless_notes"].content_sha256
+        assert _sortable_cell(None) < _sortable_cell(True) < _sortable_cell(10) < _sortable_cell("alpha")
+
+    def test_bulk_insert_redacts_row_parameters_and_scopes_grants(self):
+        secret_customer = "SECRET_CUSTOMER_PII_NAME"
+        mock_sess = MagicMock()
+        mock_sess.execute.side_effect = IntegrityError(
+            "INSERT INTO analytics.dim_customers ...",
+            {"name": secret_customer, "customer_id": 1},
+            Exception("duplicate key value"),
+        )
+
+        with pytest.raises(RuntimeError) as exc_info:
+            _insert_table_rows(
+                mock_sess,
+                "analytics",
+                "dim_customers",
+                [{"customer_id": 1, "raw_customer_id": 1, "name": secret_customer}],
+            )
+        msg = str(exc_info.value)
+        assert "Bulk insert failed for analytics.dim_customers (1 rows): IntegrityError" in msg
+        assert secret_customer not in msg
+        assert exc_info.value.__cause__ is None
+        assert get_engine().hide_parameters is True
+
+        ddl = "\n".join(build_analytics_ddl("analytics"))
+        assert "margin_pct NUMERIC(18, 6)" in ddl
+        assert "ALTER TABLE \"analytics\".dim_products ALTER COLUMN margin_pct TYPE NUMERIC(18, 6)" in ddl
+        assert "ALTER TABLE \"analytics\".fact_invoice_items ALTER COLUMN margin_pct TYPE NUMERIC(18, 6)" in ddl
+
+        grant_sess = MagicMock()
+        _grant_readonly_select(grant_sess, "analytics")
+        executed_sql = str(grant_sess.execute.call_args.args[0])
+        assert "ALL TABLES IN SCHEMA" not in executed_sql
+        for tbl in ANALYTICS_TABLE_ORDER:
+            assert f'"analytics"."{tbl}"' in executed_sql
+
+    def test_standalone_pipeline_failure_marks_failed_outside_rolled_back_tx(self, monkeypatch):
+        lifecycle: list[tuple[str, str | None]] = []
+        tx_state = {"rolled_back": False, "entered": 0}
+
+        @contextmanager
+        def _fake_get_session():
+            tx_state["entered"] += 1
+            sess = MagicMock()
+            try:
+                yield sess
+            except Exception:
+                tx_state["rolled_back"] = True
+                lifecycle.append(("session_rolled_back", None))
+                raise
+
+        class _FakeRepairLogger:
+            def __init__(self, session=None, *, executed_by="system", ensure_schema=True):
+                self.session = session
+
+            def start_batch(self, batch_id=None, notes=None):
+                lifecycle.append(("start_batch", f"standalone={self.session is None}:{batch_id}"))
+                return batch_id
+
+            def complete_batch(self, batch_id, *, status="COMPLETED"):
+                lifecycle.append(("complete_batch", f"standalone={self.session is None}:{status}:{batch_id}"))
+
+        monkeypatch.setattr(etl_pipeline, "get_session", _fake_get_session)
+        monkeypatch.setattr(etl_pipeline, "RepairLogger", _FakeRepairLogger)
+        monkeypatch.setattr(
+            etl_pipeline,
+            "compute_schema_checksum",
+            MagicMock(side_effect=RuntimeError("boom inside pipeline")),
+        )
+
+        with pytest.raises(RuntimeError, match="boom inside pipeline"):
+            run_etl_pipeline(
+                source_schema="raw",
+                staging_schema="staging",
+                analytics_schema="analytics",
+                session=None,
+                batch_id="etl_standalone_fail_unit",
+            )
+
+        assert tx_state["rolled_back"] is True
+        assert lifecycle == [
+            ("start_batch", "standalone=True:etl_standalone_fail_unit"),
+            ("session_rolled_back", None),
+            ("complete_batch", "standalone=True:FAILED:etl_standalone_fail_unit"),
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -278,3 +439,68 @@ class TestETLPipelineIntegration:
             text("SELECT status FROM dq_audit.repair_batches WHERE batch_id = 'etl_fail_rollback_test'")
         ).scalar_one()
         assert batch_status == "FAILED"
+
+    def test_extreme_negative_margin_pct_widens_and_loads(self, db_session):
+        """
+        Pre-existing NUMERIC(10, 6) `margin_pct` columns are widened idempotently to NUMERIC(18, 6)
+        and accept extreme negative percentages such as -10000.000000 without overflow.
+        """
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        db_session.execute(text("DROP TABLE IF EXISTS analytics.fact_invoice_items CASCADE"))
+        db_session.execute(text("DROP TABLE IF EXISTS analytics.dim_products CASCADE"))
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.dim_products ("
+                "product_id INTEGER PRIMARY KEY, raw_product_id INTEGER NOT NULL, "
+                "sku TEXT NOT NULL, name TEXT NOT NULL, name_normalized TEXT, canonical_product_name TEXT, "
+                "category_id INTEGER, category_name TEXT, suggested_category TEXT, "
+                "sale_price NUMERIC(12, 2) NOT NULL, cost_price NUMERIC(12, 2) NOT NULL, "
+                "unit_margin NUMERIC(12, 2) NOT NULL, margin_pct NUMERIC(10, 6), "
+                "margin_band TEXT NOT NULL, price_invalid BOOLEAN NOT NULL DEFAULT FALSE, "
+                "active BOOLEAN NOT NULL DEFAULT TRUE, archived BOOLEAN NOT NULL DEFAULT FALSE, "
+                "dq_status TEXT NOT NULL DEFAULT 'CLEAN', created_cairo_date DATE)"
+            )
+        )
+
+        m = compute_margin_metrics(Decimal("0.01"), Decimal("100.01"), Decimal(1))
+        assert m.margin_pct == Decimal("-10000.000000")
+
+        bundle = TransformBundle(
+            etl_batch_id="etl_wide_margin_test",
+            source_schema="staging",
+            dim_products=[
+                {
+                    "product_id": 999999,
+                    "raw_product_id": 999999,
+                    "sku": "SKU-LOSS-TEST",
+                    "name": "Extreme Loss Test Product",
+                    "name_normalized": "extreme loss test product",
+                    "canonical_product_name": None,
+                    "category_id": None,
+                    "category_name": None,
+                    "suggested_category": None,
+                    "sale_price": Decimal("0.01"),
+                    "cost_price": Decimal("100.01"),
+                    "unit_margin": m.unit_margin,
+                    "margin_pct": m.margin_pct,
+                    "margin_band": m.margin_band,
+                    "price_invalid": False,
+                    "active": True,
+                    "archived": False,
+                    "dq_status": "CLEAN",
+                    "created_cairo_date": date(2026, 1, 1),
+                }
+            ],
+        )
+
+        summary = load_analytics_schema(
+            bundle,
+            session=db_session,
+            target_schema="analytics",
+            record_lineage=False,
+        )
+        assert summary.table_row_counts["dim_products"] == 1
+        loaded_pct = db_session.execute(
+            text("SELECT margin_pct FROM analytics.dim_products WHERE product_id = 999999")
+        ).scalar_one()
+        assert loaded_pct == Decimal("-10000.000000")

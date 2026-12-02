@@ -99,6 +99,8 @@ def compute_margin_metrics(
 
     Band boundaries (on unrounded `margin_pct = (sale - cost) / sale`):
     - `sale_price <= 0` or `None` -> `"Invalid (zero price)"`, `margin_pct = None`
+      (when `sale_price <= 0` with non-null `sale_price`, `unit_margin` and `margin_amount`
+      still capture the real margin loss from `(sale - cost)` and `(sale - cost) * qty`)
     - `margin_pct >= 0.40` -> `"High (≥40%)"`
     - `0.20 <= margin_pct < 0.40` -> `"Normal (20%–<40%)"`
     - `margin_pct < 0.20` -> `"Low (<20%)"`
@@ -114,10 +116,13 @@ def compute_margin_metrics(
     cost = _to_decimal(cost_price, default=Decimal(0))
     qty = _to_decimal(quantity, default=Decimal(1))
 
+    unit_margin = (sale - cost).quantize(Decimal("0.01"))
+    margin_amount = ((sale - cost) * qty).quantize(Decimal("0.01"))
+
     if sale <= 0:
         return MarginMetrics(
-            unit_margin=Decimal("0.00"),
-            margin_amount=Decimal("0.00"),
+            unit_margin=unit_margin,
+            margin_amount=margin_amount,
             margin_pct=None,
             margin_band=MARGIN_BAND_INVALID,
         )

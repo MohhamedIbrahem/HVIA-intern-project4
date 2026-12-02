@@ -18,6 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from config.logging_config import get_logger, log_execution
@@ -114,7 +115,7 @@ def build_analytics_ddl(schema_name: str = "analytics") -> tuple[str, ...]:
             sale_price NUMERIC(12, 2) NOT NULL,
             cost_price NUMERIC(12, 2) NOT NULL,
             unit_margin NUMERIC(12, 2) NOT NULL,
-            margin_pct NUMERIC(10, 6),
+            margin_pct NUMERIC(18, 6),
             margin_band TEXT NOT NULL,
             price_invalid BOOLEAN NOT NULL DEFAULT FALSE,
             active BOOLEAN NOT NULL DEFAULT TRUE,
@@ -195,7 +196,7 @@ def build_analytics_ddl(schema_name: str = "analytics") -> tuple[str, ...]:
             unit_cost_price NUMERIC(12, 2) NOT NULL,
             line_total NUMERIC(12, 2) NOT NULL,
             margin_amount NUMERIC(14, 2) NOT NULL,
-            margin_pct NUMERIC(10, 6),
+            margin_pct NUMERIC(18, 6),
             margin_band TEXT NOT NULL,
             price_override_reason TEXT NOT NULL DEFAULT '',
             price_review_status TEXT NOT NULL DEFAULT 'ok',
@@ -277,18 +278,24 @@ def build_analytics_ddl(schema_name: str = "analytics") -> tuple[str, ...]:
             computed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
         """,
+        f"ALTER TABLE {q}.dim_products ALTER COLUMN margin_pct TYPE NUMERIC(18, 6)",
+        f"ALTER TABLE {q}.fact_invoice_items ALTER COLUMN margin_pct TYPE NUMERIC(18, 6)",
     )
 
 
 def _grant_readonly_select(session: Session, schema_name: str) -> None:
-    """Grant read-only SELECT on `analytics` to `amira_readonly` if the role exists."""
+    """Grant read-only SELECT on analytics star-schema tables to `amira_readonly` if the role exists."""
     q = quote_ident(schema_name)
+    table_grants = "; ".join(
+        f"EXECUTE 'GRANT SELECT ON {q}.{quote_ident(tbl)} TO amira_readonly'"
+        for tbl in ANALYTICS_TABLE_ORDER
+    )
     session.execute(
         text(
             "DO $$ BEGIN "
             "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'amira_readonly') THEN "
             f"EXECUTE 'GRANT USAGE ON SCHEMA {q} TO amira_readonly'; "
-            f"EXECUTE 'GRANT SELECT ON ALL TABLES IN SCHEMA {q} TO amira_readonly'; "
+            f"{table_grants}; "
             "END IF; "
             "END $$"
         )
@@ -523,7 +530,12 @@ def _insert_table_rows(
         f"INSERT INTO {quote_ident(schema_name)}.{quote_ident(table_name)} ({col_sql}) VALUES ({val_sql})"
     )
     payload = [{c: row.get(c) for c in cols} for row in rows]
-    session.execute(stmt, payload)
+    try:
+        session.execute(stmt, payload)
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            f"Bulk insert failed for {schema_name}.{table_name} ({len(payload)} rows): {type(exc).__name__}"
+        ) from None
     return len(payload)
 
 

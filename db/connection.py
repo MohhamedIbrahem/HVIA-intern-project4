@@ -85,6 +85,7 @@ def get_engine():
             max_overflow=settings.db_max_overflow,
             pool_pre_ping=True,
             echo=False,
+            hide_parameters=True,
         )
         logger.info(
             "Sync engine created: pool_size=%d, max_overflow=%d",
@@ -135,6 +136,7 @@ def get_app_engine():
             max_overflow=settings.db_max_overflow,
             pool_pre_ping=True,
             echo=False,
+            hide_parameters=True,
         )
         logger.info(
             "App engine created (role=%s, pool_size=%d, max_overflow=%d)",
@@ -207,6 +209,7 @@ def _create_admin_async_engine() -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         echo=False,
+        hide_parameters=True,
     )
     logger.info("Async engine created")
     return engine
@@ -225,6 +228,7 @@ def _create_app_async_engine() -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         echo=False,
+        hide_parameters=True,
     )
     logger.info("App async engine created (role=%s)", settings.postgres_app_user)
     return engine
