@@ -34,6 +34,7 @@ from ai.client import OllamaClient
 from data_quality.repairer import RepairLogger
 from data_quality.review_queue import (
     REVIEW_QUEUE_DDL,
+    IncompleteScanError,
     ReviewQueueManager,
     _cli_main,
     _sanitize_ai_payload,
@@ -422,9 +423,10 @@ class TestReviewQueueIntegration:
 
         mgr = ReviewQueueManager(session=db_session)
         summary1 = mgr.populate_review_queue(source_schema="analytics", include_tier3_staging=False)
-        assert summary1.review_queue_total == 2
+        assert summary1.financial_discrepancies_total == 2
 
-        items = mgr.list_review_items(source_schema="analytics")
+        items = [i for i in mgr.list_review_items(source_schema="analytics") if i.financial_discrepancy_id is not None]
+        assert len(items) == 2
         assert all(i.status == "PENDING" for i in items)
         neg_item = next(i for i in items if i.issue_code == "NEGATIVE_AMOUNT")
         zero_item = next(i for i in items if i.issue_code == "ZERO_AMOUNT")
@@ -507,13 +509,15 @@ class TestReviewQueueIntegration:
         """
         db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
         db_session.execute(text("DROP TABLE IF EXISTS analytics.composite_lines CASCADE"))
-        db_session.execute(
-            text(
-                "CREATE TABLE analytics.composite_lines ("
-                "invoice_id integer NOT NULL, line_no integer NOT NULL, "
-                "_dq_status text, _dq_flags text, PRIMARY KEY (invoice_id, line_no))"
+        db_session.execute(text("DROP TABLE IF EXISTS analytics.compositexlines CASCADE"))
+        for tbl in ("composite_lines", "compositexlines"):
+            db_session.execute(
+                text(
+                    f"CREATE TABLE analytics.{tbl} ("
+                    "invoice_id integer NOT NULL, line_no integer NOT NULL, "
+                    "_dq_status text, _dq_flags text, PRIMARY KEY (invoice_id, line_no))"
+                )
             )
-        )
         db_session.execute(
             text(
                 "INSERT INTO analytics.composite_lines VALUES "
@@ -521,9 +525,17 @@ class TestReviewQueueIntegration:
                 "(42, 2, 'TIER3_REVIEW', 'TIER2_UNMATCHED')"
             )
         )
+        # Ensure '_' in 'composite_lines' never acts as SQL LIKE wildcard against 'compositexlines'
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.compositexlines VALUES "
+                "(42, 1, 'TIER3_REVIEW', 'OTHER_FLAG')"
+            )
+        )
 
         mgr = ReviewQueueManager(session=db_session)
         from data_quality import review_queue
+        from data_quality.rules.duplicates import DuplicateScanReport
         from data_quality.rules.referential import ReferentialScanReport
 
         monkeypatch.setattr(
@@ -532,12 +544,31 @@ class TestReviewQueueIntegration:
             lambda **kw: ReferentialScanReport(schema_name=kw["schema"], errors=["arithmetic: SQL_FAILED"]),
         )
         summary = mgr.populate_review_queue(source_schema="analytics")
-        assert summary.tier3_records_queued == 2
+        assert summary.tier3_records_queued == 3
         assert "arithmetic: SQL_FAILED" in summary.scan_errors
 
         tier3_items = mgr.list_review_items(item_type="TIER3_RECORD", source_schema="analytics")
-        assert len(tier3_items) == 2
-        assert {i.record_pk for i in tier3_items} == {"[42,1]", "[42,2]"}
+        assert len(tier3_items) == 3
+        assert {i.record_pk for i in tier3_items if i.table_name == "composite_lines"} == {"[42,1]", "[42,2]"}
+        xline = next(i for i in tier3_items if i.table_name == "compositexlines")
+        assert xline.issue_code == "OTHER_FLAG"
+
+        # Standalone scan methods raise IncompleteScanError rather than returning silent []
+        with pytest.raises(IncompleteScanError, match="arithmetic: SQL_FAILED"):
+            mgr.flag_financial_discrepancies(source_schema="analytics")
+
+        monkeypatch.setattr(
+            review_queue,
+            "scan_schema_duplicates",
+            lambda **kw: DuplicateScanReport(
+                schema_name=kw["schema"],
+                duplicate_threshold=88.0,
+                catalog_match_threshold=85.0,
+                errors=["duplicates: SQL_FAILED"],
+            ),
+        )
+        with pytest.raises(IncompleteScanError, match="duplicates: SQL_FAILED"):
+            mgr.capture_duplicate_clusters(source_schema="analytics")
 
     def test_export_and_import_decisions_json_roundtrip(self, db_session, tmp_path: Path):
         """
@@ -626,7 +657,7 @@ class TestReviewQueueIntegration:
         assert res.skipped == count - 2
         assert res.errors == []
 
-        # Continue-on-error collects malformed types (list status, int rationale) and applies later valid entry
+        # Continue-on-error collects malformed types (list status, int rationale, NUL char) and applies later valid entry
         bad_then_good = {
             "decisions": [
                 {
@@ -641,9 +672,16 @@ class TestReviewQueueIntegration:
                     "rationale": 12345,
                 },
                 {
+                    "queue_id": doc["decisions"][2]["queue_id"],
+                    "status": "APPROVED",
+                    "reviewed_by": "auditor_x",
+                    "rationale": "bad\x00note",
+                },
+                {
                     "queue_id": doc["decisions"][3]["queue_id"],
                     "queue_key": doc["decisions"][3]["queue_key"],
                     "source_schema": "analytics",
+                    "evidence_revision": doc["decisions"][3]["evidence_revision"],
                     "status": "APPROVED",
                     "reviewed_by": "auditor_3",
                     "rationale": "Verified",
@@ -654,4 +692,135 @@ class TestReviewQueueIntegration:
         mixed_path.write_text(json.dumps(bad_then_good, ensure_ascii=False), encoding="utf-8")
         mixed_res = mgr.import_decisions(mixed_path, stop_on_error=False)
         assert mixed_res.applied == 1
-        assert len(mixed_res.errors) == 2
+        assert len(mixed_res.errors) == 3
+
+    def test_deferred_discrepancy_cluster_versioning_and_stale_revision_import(
+        self, db_session, monkeypatch, tmp_path: Path
+    ):
+        """
+        Verify:
+        - Deferred financial queue items keep their original discrepancy intact when variance changes;
+          a new discrepancy & queue version (:v2) are created cleanly.
+        - Duplicate cluster evidence changes after approval create a new PENDING cluster version.
+        - Importing an exported decision whose evidence changed since export fails with ValueError.
+        """
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        for tbl in ("treasury_additions", "products"):
+            db_session.execute(text(f"DROP TABLE IF EXISTS analytics.{tbl} CASCADE"))
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.treasury_additions ("
+                "id integer PRIMARY KEY, amount numeric(12,2), method varchar(32))"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.treasury_additions VALUES "
+                "(1, -20.00, 'cash'), (2, -50.00, 'cash')"
+            )
+        )
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.products ("
+                "id integer PRIMARY KEY, name varchar(120))"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.products VALUES "
+                "(10, 'عرض 6 قطع'), (11, 'عرض ست قطع')"
+            )
+        )
+
+        mgr = ReviewQueueManager(session=db_session)
+        mgr.populate_review_queue(source_schema="analytics", include_tier3_staging=False)
+
+        # 1. Defer id=1 (-20) and approve duplicate cluster
+        fin_items = mgr.list_review_items(item_type="FINANCIAL_DISCREPANCY", source_schema="analytics")
+        item1 = next(i for i in fin_items if i.record_pk == "1")
+        item2 = next(i for i in fin_items if i.record_pk == "2")
+        mgr.decide_review_item(item1.id, status="DEFERRED", reviewed_by="alice", rationale="Need voucher")
+
+        dup_items = mgr.list_review_items(item_type="DUPLICATE_CLUSTER", source_schema="analytics")
+        assert len(dup_items) == 1
+        dup_v1 = dup_items[0]
+        mgr.decide_review_item(dup_v1.id, status="APPROVED", reviewed_by="alice", rationale="Merged")
+
+        # 2. Export pending item2 (-50) BEFORE updating amount to -500
+        stale_export = tmp_path / "stale_export.json"
+        mgr.export_decisions(stale_export, status="PENDING", source_schema="analytics")
+        stale_doc = json.loads(stale_export.read_text(encoding="utf-8"))
+        target_entry = next(e for e in stale_doc["decisions"] if e["queue_id"] == item2.id)
+        target_entry["status"] = "APPROVED"
+        target_entry["reviewed_by"] = "bob"
+        stale_import = tmp_path / "stale_import.json"
+        stale_import.write_text(json.dumps({"decisions": [target_entry]}), encoding="utf-8")
+
+        # 3. Mutate row 1 (-20 -> -200) and row 2 (-50 -> -500) + cluster similarity score (90 -> 96)
+        db_session.execute(
+            text(
+                "UPDATE analytics.treasury_additions "
+                "SET amount = CASE id WHEN 1 THEN -200.00 ELSE -500.00 END"
+            )
+        )
+        from data_quality import review_queue
+        from data_quality.rules.duplicates import DuplicateCluster, DuplicateScanReport
+
+        monkeypatch.setattr(
+            review_queue,
+            "scan_schema_duplicates",
+            lambda **kw: DuplicateScanReport(
+                schema_name=kw["schema"],
+                duplicate_threshold=88.0,
+                catalog_match_threshold=85.0,
+                duplicate_clusters=[
+                    DuplicateCluster(
+                        cluster_id="products_99",
+                        table_name="products",
+                        column_name="name",
+                        record_ids=[10, 11],
+                        similarity_score=96.0,
+                        match_rule="fuzzy_arabic_token_sort",
+                        repair_tier="Tier 2 AI-Assist",
+                        canonical_key_hash="abc123",
+                        diagnostic_summary="updated score cluster",
+                    )
+                ],
+            ),
+        )
+        mgr.populate_review_queue(source_schema="analytics", include_tier3_staging=False)
+
+        # Deferred v1 discrepancy stays -20; new :v2 discrepancy created at -200
+        v1_disc = db_session.execute(
+            text("SELECT variance, status FROM dq_audit.financial_discrepancies WHERE id = :fid"),
+            {"fid": item1.financial_discrepancy_id},
+        ).mappings().one()
+        assert v1_disc["variance"] == Decimal("-20.0000")
+        assert v1_disc["status"] == "OPEN"
+
+        fin_items_after = mgr.list_review_items(item_type="FINANCIAL_DISCREPANCY", source_schema="analytics")
+        item1_v2 = next(i for i in fin_items_after if i.record_pk == "1" and i.id != item1.id)
+        assert item1_v2.financial_discrepancy_id != item1.financial_discrepancy_id
+        assert item1_v2.payload_json["variance"] == "-200.0000"
+
+        # Changed cluster similarity score created a fresh PENDING cluster & queue item
+        clusters_after = (
+            db_session.execute(
+                text(
+                    "SELECT cluster_key, similarity_score, review_status "
+                    "FROM dq_audit.duplicate_clusters "
+                    "WHERE source_schema = 'analytics' AND table_name = 'products' ORDER BY id"
+                )
+            )
+            .mappings()
+            .all()
+        )
+        assert len(clusters_after) == 2
+        assert clusters_after[0]["review_status"] == "APPROVED"
+        assert clusters_after[1]["cluster_key"].endswith(":v2")
+        assert float(clusters_after[1]["similarity_score"]) == 96.0
+        assert clusters_after[1]["review_status"] == "PENDING"
+
+        # Stale import rejected because item2 evidence changed (-50 -> -500)
+        with pytest.raises(ValueError, match="Evidence changed since export"):
+            mgr.import_decisions(stale_import, stop_on_error=True)
