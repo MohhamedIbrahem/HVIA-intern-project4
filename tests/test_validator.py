@@ -27,7 +27,8 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pandera.errors as pa_errors
 import pytest
-from sqlalchemy import text
+from sqlalchemy import Integer, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from ai.advisor import AIAdvisor
 from ai.client import OllamaClient
@@ -533,6 +534,176 @@ class TestValidatorUnit:
         )
         assert _cli_main() == 2
 
+    def test_comparator_catches_column_migration_repeated_digits_and_unmatched_nulls(self):
+        before = DiagnosisReport(
+            schema_name="raw",
+            issues=[
+                DQIssue(
+                    dimension="DUPLICATES",
+                    issue_code="REPEATED_OR_TEST_DIGITS",
+                    table_name="customers",
+                    column_name="phone",
+                    record_id=10,
+                    severity="MEDIUM",
+                    repair_tier="Tier 1 Auto",
+                    diagnostic_summary="repeated",
+                    source_module="duplicates",
+                ),
+                DQIssue(
+                    dimension="ARABIC_TEXT",
+                    issue_code="TA_MARBUTA_HA_CONFUSION",
+                    table_name="customers",
+                    column_name="name",
+                    record_id=5,
+                    severity="LOW",
+                    repair_tier="Tier 2 AI-Assist",
+                    diagnostic_summary="ta",
+                    source_module="arabic_text",
+                ),
+            ],
+        )
+        # 1. Valid shift on exact record_id=10 + unchanged TA_MARBUTA on record_id=5
+        after_same = DiagnosisReport(
+            schema_name="staging",
+            issues=[
+                DQIssue(
+                    dimension="DUPLICATES",
+                    issue_code="EMPTY_OR_NULL",
+                    table_name="customers",
+                    column_name="phone",
+                    record_id=10,
+                    severity="LOW",
+                    repair_tier="Tier 1 Auto",
+                    diagnostic_summary="null",
+                    source_module="duplicates",
+                ),
+                DQIssue(
+                    dimension="ARABIC_TEXT",
+                    issue_code="TA_MARBUTA_HA_CONFUSION",
+                    table_name="customers",
+                    column_name="name",
+                    record_id=5,
+                    severity="LOW",
+                    repair_tier="Tier 2 AI-Assist",
+                    diagnostic_summary="ta",
+                    source_module="arabic_text",
+                ),
+            ],
+        )
+        comp_ok = compare_before_after_diagnosis(before, after_same)
+        assert comp_ok.regressions_detected == 0
+        assert comp_ok.tier1_scoped_before == 1
+        assert comp_ok.tier1_scoped_remaining == 0
+
+        # 2. Unmatched NULL on different record_id=99 AND TA_MARBUTA moved to products.name must BOTH regress!
+        after_shifted_bad = DiagnosisReport(
+            schema_name="staging",
+            issues=[
+                DQIssue(
+                    dimension="DUPLICATES",
+                    issue_code="EMPTY_OR_NULL",
+                    table_name="customers",
+                    column_name="phone",
+                    record_id=99,
+                    severity="LOW",
+                    repair_tier="Tier 1 Auto",
+                    diagnostic_summary="null on valid customer",
+                    source_module="duplicates",
+                ),
+                DQIssue(
+                    dimension="ARABIC_TEXT",
+                    issue_code="TA_MARBUTA_HA_CONFUSION",
+                    table_name="products",
+                    column_name="name",
+                    record_id=5,
+                    severity="LOW",
+                    repair_tier="Tier 2 AI-Assist",
+                    diagnostic_summary="moved ta",
+                    source_module="arabic_text",
+                ),
+            ],
+        )
+        comp_bad = compare_before_after_diagnosis(before, after_shifted_bad)
+        assert comp_bad.regressions_detected == 2
+        statuses = {d.issue_code: d.status for d in comp_bad.issue_deltas}
+        assert statuses["EMPTY_OR_NULL"] == "REGRESSION"
+        assert statuses["TA_MARBUTA_HA_CONFUSION"] == "REGRESSION"
+
+    def test_validate_guards_pending_orm_schema_mismatch_incomplete_and_docs_phone(self, monkeypatch):
+        class _Base(DeclarativeBase):
+            pass
+
+        class _Dummy(_Base):
+            __tablename__ = "dummy"
+            id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+        pending_sess = Session()
+        pending_sess.add(_Dummy(id=1))
+        with pytest.raises(ValueError, match="pending ORM changes"):
+            validate_post_repair(session=pending_sess)
+
+        # Mock healthy DB steps to test schema mismatch & incomplete diagnosis handling cleanly
+        mock_sess = MagicMock()
+        mock_sess.in_transaction.return_value = True
+        mock_sess.execute.return_value.scalar.return_value = "repeatable read"
+
+        from data_quality import validator as dq_val
+        from data_quality.validator import (
+            HistoricalIntegrityCheck,
+            PanderaTableValidationResult,
+        )
+
+        monkeypatch.setattr(
+            dq_val,
+            "_run_pandera_suite",
+            lambda s, stg, ana: [
+                PanderaTableValidationResult(schema_name=ana, table_name="dim_branches", rows_checked=1, passed=True)
+            ],
+        )
+        monkeypatch.setattr(dq_val, "run_sql_validation_checks", lambda s, staging_schema, analytics_schema: [])
+        monkeypatch.setattr(
+            dq_val,
+            "check_historical_integrity",
+            lambda s, source_schema, staging_schema, analytics_schema: HistoricalIntegrityCheck(
+                tables_checked=42,
+                row_count_parity_ok=True,
+                raw_staging_price_diffs=0,
+                raw_analytics_price_diffs=0,
+                raw_invoice_sum=Decimal(10),
+                staging_invoice_sum=Decimal(10),
+                analytics_invoice_sum=Decimal(10),
+                raw_line_sum=Decimal(10),
+                staging_line_sum=Decimal(10),
+                analytics_line_sum=Decimal(10),
+                passed=True,
+            ),
+        )
+
+        # Schema mismatch fails immediately
+        with pytest.raises(ValueError, match="must match"):
+            validate_post_repair(
+                session=mock_sess,
+                before_diagnosis=DiagnosisReport(schema_name="wrong_schema", issues=[]),
+                after_diagnosis=DiagnosisReport(schema_name="staging", issues=[]),
+            )
+
+        # Incomplete diagnosis fails gate without leaking raw error text
+        secret_err = "SECRET_SQL_ERROR_TOKEN"
+        rep_incomplete = validate_post_repair(
+            session=mock_sess,
+            before_diagnosis=DiagnosisReport(schema_name="raw", issues=[]),
+            after_diagnosis=DiagnosisReport(
+                schema_name="staging",
+                issues=[_issue("MASKED_PLACEHOLDER", dimension="DUPLICATES", col="phone")],
+                errors=[secret_err],
+            ),
+        )
+        assert rep_incomplete.passed is False
+        assert any("Diagnosis incomplete for 'staging': 1" in r for r in rep_incomplete.failure_reasons)
+        assert secret_err not in " ".join(rep_incomplete.failure_reasons)
+        docs_text = render_docs_quality_summary(rep_incomplete)
+        assert "phone cleanup incomplete" in docs_text
+
 
 # ---------------------------------------------------------------------------
 # Integration Tests (Savepoint-Isolated PostgreSQL `db_session`)
@@ -559,11 +730,16 @@ class TestValidatorIntegration:
     def test_live_post_repair_validation_passes_with_zero_regressions(self, db_session):
         self._ensure_staging_and_analytics(db_session)
 
+        # Active READ COMMITTED fixture session is rejected unless explicitly opted out
+        with pytest.raises(ValueError, match="REPEATABLE READ or SERIALIZABLE"):
+            validate_post_repair(session=db_session)
+
         report = validate_post_repair(
             session=db_session,
             source_schema="raw",
             staging_schema="staging",
             analytics_schema="analytics",
+            require_consistent_snapshot=False,
         )
         assert report.passed is True, f"Validation failed: {report.failure_reasons}"
         assert len(report.pandera_results) == 19
@@ -577,12 +753,12 @@ class TestValidatorIntegration:
         assert report.comparison.tier1_after_raw_columns < report.comparison.tier1_before
         assert report.comparison.regressions_detected == 0
 
-    def test_injected_negative_line_total_in_analytics_fails_validation_gate(self, db_session):
+    def test_injected_negative_line_total_and_parity_anomalies_fail_cleanly(self, db_session):
         self._ensure_staging_and_analytics(db_session)
         clean_before = DiagnosisReport(schema_name="raw", issues=[])
         clean_after = DiagnosisReport(schema_name="staging", issues=[])
 
-        # Inject a corrupt negative `line_total` inside the savepoint-isolated transaction
+        # 1. Corrupt negative `line_total` + altered `discount_value` + duplicate zero-total invoice
         target_id = db_session.execute(
             text("SELECT invoice_item_id FROM analytics.fact_invoice_items ORDER BY invoice_item_id LIMIT 1")
         ).scalar_one()
@@ -590,6 +766,15 @@ class TestValidatorIntegration:
             text("UPDATE analytics.fact_invoice_items SET line_total = -25.00 WHERE invoice_item_id = :iid"),
             {"iid": target_id},
         )
+        inv_id = db_session.execute(
+            text("SELECT invoice_id FROM analytics.fact_invoices ORDER BY invoice_id LIMIT 1")
+        ).scalar_one()
+        db_session.execute(
+            text("UPDATE analytics.fact_invoices SET discount_value = discount_value + 1 WHERE invoice_id = :vid"),
+            {"vid": inv_id},
+        )
+        # Drop one staging table to verify savepoint recovery preserves later checks & gate output
+        db_session.execute(text("DROP TABLE staging.payments CASCADE"))
 
         report = validate_post_repair(
             session=db_session,
@@ -598,10 +783,10 @@ class TestValidatorIntegration:
             analytics_schema="analytics",
             before_diagnosis=clean_before,
             after_diagnosis=clean_after,
+            require_consistent_snapshot=False,
         )
         assert report.passed is False
         assert report.historical_integrity.passed is False
-        assert report.historical_integrity.raw_analytics_price_diffs >= 1
 
         fact_item_contract = next(
             r for r in report.pandera_results if r.schema_name == "analytics" and r.table_name == "fact_invoice_items"
@@ -609,5 +794,57 @@ class TestValidatorIntegration:
         assert fact_item_contract.passed is False
         assert any(v.column == "line_total" for v in fact_item_contract.violations)
 
+        stg_pay_contract = next(
+            r for r in report.pandera_results if r.schema_name == "staging" and r.table_name == "payments"
+        )
+        assert stg_pay_contract.passed is False
+        assert stg_pay_contract.error and "Contract read error" in stg_pay_contract.error
+
         nonneg_sql = next(c for c in report.sql_checks if c.rule_id == "SQL_VAL_NONNEGATIVE_SALES")
         assert nonneg_sql.passed is False
+        methods_sql = next(c for c in report.sql_checks if c.rule_id == "SQL_VAL_CANONICAL_PAYMENT_METHODS")
+        assert methods_sql.passed is False
+
+    def test_duplicate_zero_total_fact_and_discount_value_fail_historical_integrity(self, db_session):
+        self._ensure_staging_and_analytics(db_session)
+        from data_quality.validator import check_historical_integrity
+
+        # 1. Alter discount_value without touching total/discount_amount
+        inv_id = db_session.execute(
+            text("SELECT invoice_id FROM analytics.fact_invoices ORDER BY invoice_id LIMIT 1")
+        ).scalar_one()
+        db_session.execute(
+            text("UPDATE analytics.fact_invoices SET discount_value = discount_value + 5 WHERE invoice_id = :vid"),
+            {"vid": inv_id},
+        )
+        hist_disc = check_historical_integrity(
+            db_session, source_schema="raw", staging_schema="staging", analytics_schema="analytics"
+        )
+        assert hist_disc.passed is False
+        assert hist_disc.raw_analytics_price_diffs >= 1
+
+        # Undo discount_value edit; inject a second 0.00-total duplicate fact row for the same raw_invoice_id
+        db_session.execute(
+            text("UPDATE analytics.fact_invoices SET discount_value = discount_value - 5 WHERE invoice_id = :vid"),
+            {"vid": inv_id},
+        )
+        row = db_session.execute(
+            text("SELECT * FROM analytics.fact_invoices WHERE invoice_id = :vid"), {"vid": inv_id}
+        ).mappings().one()
+        cols = [k for k in row if k != "invoice_id"]
+        dup_vals = dict(row)
+        dup_vals["invoice_id"] = 999999
+        dup_vals["subtotal"] = Decimal("0.00")
+        dup_vals["total"] = Decimal("0.00")
+        dup_vals["paid_amount"] = Decimal("0.00")
+        dup_vals["remaining_amount"] = Decimal("0.00")
+        col_sql = ", ".join(["invoice_id", *cols])
+        val_sql = ", ".join(f":{c}" for c in ["invoice_id", *cols])
+        db_session.execute(text(f"INSERT INTO analytics.fact_invoices ({col_sql}) VALUES ({val_sql})"), dup_vals)
+
+        hist_dup = check_historical_integrity(
+            db_session, source_schema="raw", staging_schema="staging", analytics_schema="analytics"
+        )
+        assert hist_dup.raw_invoice_sum == hist_dup.analytics_invoice_sum
+        assert hist_dup.passed is False
+        assert hist_dup.raw_analytics_price_diffs >= 1

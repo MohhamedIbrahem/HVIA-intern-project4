@@ -44,11 +44,12 @@ import pandera.errors as pa_errors
 import pandera.pandas as pa
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from config.logging_config import get_logger, log_execution, setup_logging
 from config.settings import PROJECT_ROOT
-from data_quality.diagnoser import DiagnosisReport, run_diagnosis
+from data_quality.diagnoser import DiagnosisReport, DQIssue, run_diagnosis
 from data_quality.rules._audit_common import quote_ident, resolve_distinct_export_paths
 from data_quality.transform_rules import TIER1_ARABIC_TEXT_TARGETS, TIER1_PHONE_TARGETS
 from db.connection import get_session
@@ -108,7 +109,12 @@ _ENRICHMENT_COLUMNS: frozenset[str] = frozenset(
 
 # Tier-1 dirty phone issue codes resolved by nulling/normalizing corrupt phone strings
 _DIRTY_PHONE_FORMAT_CODES: frozenset[str] = frozenset(
-    {"INVALID_EGYPTIAN_MOBILE_FORMAT", "MASKED_PLACEHOLDER", "PLACEHOLDER_STRING"}
+    {
+        "INVALID_EGYPTIAN_MOBILE_FORMAT",
+        "MASKED_PLACEHOLDER",
+        "PLACEHOLDER_STRING",
+        "REPEATED_OR_TEST_DIGITS",
+    }
 )
 
 # Arabic cleaning codes targeted inside `TIER1_ARABIC_TEXT_TARGETS`
@@ -124,6 +130,7 @@ _ISSUE_JUSTIFICATIONS: dict[str, str] = {
     "INVALID_EGYPTIAN_MOBILE_FORMAT": "Resolved in staging via Tier-1 Egyptian mobile normalization / safe NULL replacement.",
     "MASKED_PLACEHOLDER": "Resolved in staging by replacing masked placeholders (****/XXXX) with NULL + _phone_valid=False.",
     "PLACEHOLDER_STRING": "Resolved in staging by replacing placeholder strings (N/A, 000) with NULL + _phone_valid=False.",
+    "REPEATED_OR_TEST_DIGITS": "Resolved in staging by replacing repeated/test phone digits with NULL + _phone_valid=False.",
     "EMPTY_OR_NULL": "Includes original NULLs plus invalid/placeholder phones safely nulled rather than fabricating numbers.",
     "REDUNDANT_WHITESPACE": "Resolved in all 9 Tier-1 business text columns; remainder resides in untouched system/log tables.",
     "TA_MARBUTA_HA_CONFUSION": "Source columns unchanged; staging increase reflects search-index normalization in name_normalized columns.",
@@ -691,7 +698,8 @@ def _run_pandera_suite(
     results: list[PanderaTableValidationResult] = []
     for table_name, contract in build_staging_contracts().items():
         try:
-            df = _fetch_table_dataframe(session, staging_schema, table_name)
+            with session.begin_nested():
+                df = _fetch_table_dataframe(session, staging_schema, table_name)
             results.append(validate_dataframe_contract(staging_schema, table_name, df, contract))
         except Exception as exc:  # noqa: BLE001
             results.append(
@@ -708,7 +716,8 @@ def _run_pandera_suite(
     for table_name in ANALYTICS_TABLE_ORDER:
         contract = analytics_contracts[table_name]
         try:
-            df = _fetch_table_dataframe(session, analytics_schema, table_name)
+            with session.begin_nested():
+                df = _fetch_table_dataframe(session, analytics_schema, table_name)
             results.append(validate_dataframe_contract(analytics_schema, table_name, df, contract))
         except Exception as exc:  # noqa: BLE001
             results.append(
@@ -741,98 +750,138 @@ def check_historical_integrity(
     stg_s = quote_ident(staging_schema)
     ana_s = quote_ident(analytics_schema)
 
-    raw_meta = inspect_schema(schema=source_schema, session=session)
-    stg_meta = inspect_schema(schema=staging_schema, session=session)
+    try:
+        with session.begin_nested():
+            raw_meta = inspect_schema(schema=source_schema, session=session)
+            stg_meta = inspect_schema(schema=staging_schema, session=session)
 
-    tables_checked = len(raw_meta.tables)
-    row_mismatches = [
-        t
-        for t, tm in raw_meta.tables.items()
-        if t not in stg_meta.tables or stg_meta.tables[t].row_count != tm.row_count
-    ]
+            tables_checked = len(raw_meta.tables)
+            row_mismatches = [
+                t
+                for t, tm in raw_meta.tables.items()
+                if t not in stg_meta.tables or stg_meta.tables[t].row_count != tm.row_count
+            ]
 
-    raw_stg_item_diffs = int(
-        session.execute(
-            text(
-                f"SELECT COUNT(*) FROM {raw_s}.invoice_items r "
-                f"FULL OUTER JOIN {stg_s}.invoice_items s ON r.id = s.id "
-                "WHERE r.id IS NULL OR s.id IS NULL "
-                "OR r.unit_sale_price IS DISTINCT FROM s.unit_sale_price "
-                "OR r.unit_cost_price IS DISTINCT FROM s.unit_cost_price "
-                "OR r.quantity IS DISTINCT FROM s.quantity "
-                "OR r.line_total IS DISTINCT FROM s.line_total"
+            raw_stg_item_diffs = int(
+                session.execute(
+                    text(
+                        f"SELECT COUNT(*) FROM {raw_s}.invoice_items r "
+                        f"FULL OUTER JOIN {stg_s}.invoice_items s ON r.id = s.id "
+                        "WHERE r.id IS NULL OR s.id IS NULL "
+                        "OR r.unit_sale_price IS DISTINCT FROM s.unit_sale_price "
+                        "OR r.unit_cost_price IS DISTINCT FROM s.unit_cost_price "
+                        "OR r.quantity IS DISTINCT FROM s.quantity "
+                        "OR r.line_total IS DISTINCT FROM s.line_total"
+                    )
+                ).scalar_one()
             )
-        ).scalar_one()
-    )
-    raw_stg_inv_diffs = int(
-        session.execute(
-            text(
-                f"SELECT COUNT(*) FROM {raw_s}.invoices r "
-                f"FULL OUTER JOIN {stg_s}.invoices s ON r.id = s.id "
-                "WHERE r.id IS NULL OR s.id IS NULL "
-                "OR r.subtotal IS DISTINCT FROM s.subtotal "
-                "OR r.discount_amount IS DISTINCT FROM s.discount_amount "
-                "OR r.shipping_price IS DISTINCT FROM s.shipping_price "
-                "OR r.total IS DISTINCT FROM s.total "
-                "OR r.paid_amount IS DISTINCT FROM s.paid_amount "
-                "OR r.remaining_amount IS DISTINCT FROM s.remaining_amount"
+            raw_stg_inv_diffs = int(
+                session.execute(
+                    text(
+                        f"SELECT COUNT(*) FROM {raw_s}.invoices r "
+                        f"FULL OUTER JOIN {stg_s}.invoices s ON r.id = s.id "
+                        "WHERE r.id IS NULL OR s.id IS NULL "
+                        "OR r.subtotal IS DISTINCT FROM s.subtotal "
+                        "OR r.discount_value IS DISTINCT FROM s.discount_value "
+                        "OR r.discount_amount IS DISTINCT FROM s.discount_amount "
+                        "OR r.shipping_price IS DISTINCT FROM s.shipping_price "
+                        "OR r.total IS DISTINCT FROM s.total "
+                        "OR r.paid_amount IS DISTINCT FROM s.paid_amount "
+                        "OR r.remaining_amount IS DISTINCT FROM s.remaining_amount"
+                    )
+                ).scalar_one()
             )
-        ).scalar_one()
-    )
 
-    raw_ana_item_diffs = int(
-        session.execute(
-            text(
-                f"SELECT COUNT(*) FROM {raw_s}.invoice_items r "
-                f"FULL OUTER JOIN {ana_s}.fact_invoice_items a ON r.id = a.raw_item_id "
-                "WHERE r.id IS NULL OR a.raw_item_id IS NULL "
-                "OR r.unit_sale_price IS DISTINCT FROM a.unit_sale_price "
-                "OR r.unit_cost_price IS DISTINCT FROM a.unit_cost_price "
-                "OR r.quantity IS DISTINCT FROM a.quantity "
-                "OR r.line_total IS DISTINCT FROM a.line_total"
+            raw_ana_item_diffs = int(
+                session.execute(
+                    text(
+                        f"SELECT COUNT(*) FROM {raw_s}.invoice_items r "
+                        f"FULL OUTER JOIN {ana_s}.fact_invoice_items a ON r.id = a.raw_item_id "
+                        "WHERE r.id IS NULL OR a.raw_item_id IS NULL "
+                        "OR r.unit_sale_price IS DISTINCT FROM a.unit_sale_price "
+                        "OR r.unit_cost_price IS DISTINCT FROM a.unit_cost_price "
+                        "OR r.quantity IS DISTINCT FROM a.quantity "
+                        "OR r.line_total IS DISTINCT FROM a.line_total"
+                    )
+                ).scalar_one()
             )
-        ).scalar_one()
-    )
-    raw_ana_inv_diffs = int(
-        session.execute(
-            text(
-                f"SELECT COUNT(*) FROM {raw_s}.invoices r "
-                f"FULL OUTER JOIN {ana_s}.fact_invoices a ON r.id = a.raw_invoice_id "
-                "WHERE r.id IS NULL OR a.raw_invoice_id IS NULL "
-                "OR r.subtotal IS DISTINCT FROM a.subtotal "
-                "OR r.discount_amount IS DISTINCT FROM a.discount_amount "
-                "OR r.shipping_price IS DISTINCT FROM a.shipping_price "
-                "OR r.total IS DISTINCT FROM a.total "
-                "OR r.paid_amount IS DISTINCT FROM a.paid_amount "
-                "OR r.remaining_amount IS DISTINCT FROM a.remaining_amount"
+            raw_ana_inv_diffs = int(
+                session.execute(
+                    text(
+                        f"SELECT COUNT(*) FROM {raw_s}.invoices r "
+                        f"FULL OUTER JOIN {ana_s}.fact_invoices a ON r.id = a.raw_invoice_id "
+                        "WHERE r.id IS NULL OR a.raw_invoice_id IS NULL "
+                        "OR r.subtotal IS DISTINCT FROM a.subtotal "
+                        "OR ROUND(COALESCE(r.discount_value, 0)::numeric, 2) IS DISTINCT FROM a.discount_value "
+                        "OR r.discount_amount IS DISTINCT FROM a.discount_amount "
+                        "OR r.shipping_price IS DISTINCT FROM a.shipping_price "
+                        "OR r.total IS DISTINCT FROM a.total "
+                        "OR r.paid_amount IS DISTINCT FROM a.paid_amount "
+                        "OR r.remaining_amount IS DISTINCT FROM a.remaining_amount"
+                    )
+                ).scalar_one()
             )
-        ).scalar_one()
-    )
+            raw_ana_item_dup_diffs = int(
+                session.execute(
+                    text(
+                        f"SELECT COUNT(*) FROM ("
+                        f"  SELECT raw_item_id FROM {ana_s}.fact_invoice_items "
+                        "  GROUP BY raw_item_id HAVING COUNT(*) != 1"
+                        ") dup_items"
+                    )
+                ).scalar_one()
+            )
+            raw_ana_inv_dup_diffs = int(
+                session.execute(
+                    text(
+                        f"SELECT COUNT(*) FROM ("
+                        f"  SELECT raw_invoice_id FROM {ana_s}.fact_invoices "
+                        "  GROUP BY raw_invoice_id HAVING COUNT(*) != 1"
+                        ") dup_invs"
+                    )
+                ).scalar_one()
+            )
 
-    raw_inv_sum = Decimal(
-        session.execute(text(f"SELECT COALESCE(SUM(total), 0) FROM {raw_s}.invoices")).scalar_one()
-    )
-    stg_inv_sum = Decimal(
-        session.execute(text(f"SELECT COALESCE(SUM(total), 0) FROM {stg_s}.invoices")).scalar_one()
-    )
-    ana_inv_sum = Decimal(
-        session.execute(text(f"SELECT COALESCE(SUM(total), 0) FROM {ana_s}.fact_invoices")).scalar_one()
-    )
+            raw_inv_sum = Decimal(
+                session.execute(text(f"SELECT COALESCE(SUM(total), 0) FROM {raw_s}.invoices")).scalar_one()
+            )
+            stg_inv_sum = Decimal(
+                session.execute(text(f"SELECT COALESCE(SUM(total), 0) FROM {stg_s}.invoices")).scalar_one()
+            )
+            ana_inv_sum = Decimal(
+                session.execute(text(f"SELECT COALESCE(SUM(total), 0) FROM {ana_s}.fact_invoices")).scalar_one()
+            )
 
-    raw_line_sum = Decimal(
-        session.execute(text(f"SELECT COALESCE(SUM(line_total), 0) FROM {raw_s}.invoice_items")).scalar_one()
-    )
-    stg_line_sum = Decimal(
-        session.execute(text(f"SELECT COALESCE(SUM(line_total), 0) FROM {stg_s}.invoice_items")).scalar_one()
-    )
-    ana_line_sum = Decimal(
-        session.execute(
-            text(f"SELECT COALESCE(SUM(line_total), 0) FROM {ana_s}.fact_invoice_items")
-        ).scalar_one()
-    )
+            raw_line_sum = Decimal(
+                session.execute(text(f"SELECT COALESCE(SUM(line_total), 0) FROM {raw_s}.invoice_items")).scalar_one()
+            )
+            stg_line_sum = Decimal(
+                session.execute(text(f"SELECT COALESCE(SUM(line_total), 0) FROM {stg_s}.invoice_items")).scalar_one()
+            )
+            ana_line_sum = Decimal(
+                session.execute(
+                    text(f"SELECT COALESCE(SUM(line_total), 0) FROM {ana_s}.fact_invoice_items")
+                ).scalar_one()
+            )
+    except SQLAlchemyError:
+        return HistoricalIntegrityCheck(
+            tables_checked=0,
+            row_count_parity_ok=False,
+            raw_staging_price_diffs=1,
+            raw_analytics_price_diffs=1,
+            raw_invoice_sum=Decimal(0),
+            staging_invoice_sum=Decimal(0),
+            analytics_invoice_sum=Decimal(0),
+            raw_line_sum=Decimal(0),
+            staging_line_sum=Decimal(0),
+            analytics_line_sum=Decimal(0),
+            passed=False,
+        )
 
     raw_staging_diffs = raw_stg_item_diffs + raw_stg_inv_diffs
-    raw_analytics_diffs = raw_ana_item_diffs + raw_ana_inv_diffs
+    raw_analytics_diffs = (
+        raw_ana_item_diffs + raw_ana_inv_diffs + raw_ana_item_dup_diffs + raw_ana_inv_dup_diffs
+    )
     sums_match = (
         raw_inv_sum == stg_inv_sum == ana_inv_sum
         and raw_line_sum == stg_line_sum == ana_line_sum
@@ -864,7 +913,7 @@ def run_sql_validation_checks(
     staging_schema: str = "staging",
     analytics_schema: str = "analytics",
 ) -> list[SQLRuleCheckResult]:
-    """Execute SQL Completeness, Validity, Uniqueness, and Consistency assertions."""
+    """Execute SQL Completeness, Validity, Uniqueness, and Consistency assertions with savepoint recovery."""
     stg = quote_ident(staging_schema)
     ana = quote_ident(analytics_schema)
 
@@ -873,167 +922,139 @@ def run_sql_validation_checks(
 
     checks: list[SQLRuleCheckResult] = []
 
-    # 1. Completeness: all 11 analytics tables populated + required non-nulls
-    empty_ana_tbls = sum(
-        1 for tbl in ANALYTICS_TABLE_ORDER if _scalar_int(f"SELECT COUNT(*) FROM {ana}.{quote_ident(tbl)}") == 0
-    )
-    checks.append(
-        SQLRuleCheckResult(
-            rule_id="SQL_COMP_ANALYTICS_POPULATED",
-            category="Completeness",
-            description="All 11 star-schema analytics tables are non-empty",
-            passed=empty_ana_tbls == 0,
-            violation_count=empty_ana_tbls,
-            detail=f"{11 - empty_ana_tbls}/11 tables populated",
-        )
-    )
+    def _run_rule(rule_id: str, category: RuleCategory, description: str, fn: Any) -> None:
+        try:
+            with session.begin_nested():
+                passed, count, detail = fn()
+            checks.append(
+                SQLRuleCheckResult(
+                    rule_id=rule_id,
+                    category=category,
+                    description=description,
+                    passed=passed,
+                    violation_count=count,
+                    detail=detail,
+                )
+            )
+        except SQLAlchemyError as exc:
+            checks.append(
+                SQLRuleCheckResult(
+                    rule_id=rule_id,
+                    category=category,
+                    description=description,
+                    passed=False,
+                    violation_count=1,
+                    detail=f"Query failed: {type(exc).__name__}",
+                )
+            )
 
-    null_required_fks = _scalar_int(
-        f"SELECT COUNT(*) FROM {ana}.fact_invoice_items WHERE invoice_id IS NULL OR etl_batch_id = ''"
-    ) + _scalar_int(
-        f"SELECT COUNT(*) FROM {ana}.fact_invoices WHERE invoice_number = '' OR etl_batch_id = ''"
-    )
-    checks.append(
-        SQLRuleCheckResult(
-            rule_id="SQL_COMP_REQUIRED_FIELDS",
-            category="Completeness",
-            description="No blank invoice numbers, empty etl_batch_id, or null item invoice_id",
-            passed=null_required_fks == 0,
-            violation_count=null_required_fks,
-            detail=f"{null_required_fks} missing required fields",
+    def _comp_populated() -> tuple[bool, int, str]:
+        empty_ana_tbls = sum(
+            1 for tbl in ANALYTICS_TABLE_ORDER if _scalar_int(f"SELECT COUNT(*) FROM {ana}.{quote_ident(tbl)}") == 0
         )
-    )
+        return empty_ana_tbls == 0, empty_ana_tbls, f"{11 - empty_ana_tbls}/11 tables populated"
 
-    # 2. Uniqueness: primary keys + continuous dim_dates calendar
-    date_span = session.execute(
-        text(
-            f"SELECT COUNT(*) AS cnt, "
-            f"COALESCE((MAX(calendar_date) - MIN(calendar_date)) + 1, 0) AS span "
-            f"FROM {ana}.dim_dates"
+    def _comp_required() -> tuple[bool, int, str]:
+        cnt = _scalar_int(
+            f"SELECT COUNT(*) FROM {ana}.fact_invoice_items WHERE invoice_id IS NULL OR etl_batch_id = ''"
+        ) + _scalar_int(
+            f"SELECT COUNT(*) FROM {ana}.fact_invoices WHERE invoice_number = '' OR etl_batch_id = ''"
         )
-    ).mappings().one()
-    date_gap_violations = 0 if int(date_span["cnt"]) > 0 and int(date_span["cnt"]) == int(date_span["span"]) else 1
-    checks.append(
-        SQLRuleCheckResult(
-            rule_id="SQL_UNIQ_CONTINUOUS_DIM_DATES",
-            category="Uniqueness",
-            description="dim_dates forms a continuous gap-free calendar span",
-            passed=date_gap_violations == 0,
-            violation_count=date_gap_violations,
-            detail=f"count={date_span['cnt']} expected_span={date_span['span']}",
-        )
-    )
+        return cnt == 0, cnt, f"{cnt} missing required fields"
 
-    # 3. Validity: monetary non-negativity + canonical payments + clean Tier-1 phones & Arabic
-    neg_invoice_items = _scalar_int(
-        f"SELECT COUNT(*) FROM {ana}.fact_invoice_items "
-        "WHERE line_total < 0 OR unit_sale_price < 0 OR unit_cost_price < 0 OR quantity <= 0"
-    )
-    neg_invoices = _scalar_int(
-        f"SELECT COUNT(*) FROM {ana}.fact_invoices "
-        "WHERE total < 0 OR subtotal < 0 OR discount_amount < 0 OR paid_amount < 0"
-    )
-    checks.append(
-        SQLRuleCheckResult(
-            rule_id="SQL_VAL_NONNEGATIVE_SALES",
-            category="Validity",
-            description="No negative line totals, invoice totals, prices, or non-positive quantities",
-            passed=(neg_invoice_items + neg_invoices) == 0,
-            violation_count=neg_invoice_items + neg_invoices,
-            detail=f"item_violations={neg_invoice_items} invoice_violations={neg_invoices}",
-        )
-    )
+    def _uniq_dim_dates() -> tuple[bool, int, str]:
+        date_span = session.execute(
+            text(
+                f"SELECT COUNT(*) AS cnt, "
+                f"COALESCE((MAX(calendar_date) - MIN(calendar_date)) + 1, 0) AS span "
+                f"FROM {ana}.dim_dates"
+            )
+        ).mappings().one()
+        gaps = 0 if int(date_span["cnt"]) > 0 and int(date_span["cnt"]) == int(date_span["span"]) else 1
+        return gaps == 0, gaps, f"count={date_span['cnt']} expected_span={date_span['span']}"
 
-    invalid_methods = _scalar_int(
-        f"SELECT COUNT(*) FROM {stg}.payments "
-        "WHERE method IS NOT NULL AND method NOT IN ('cash', 'instapay', 'wallet', 'cod', 'bank_transfer')"
-    ) + _scalar_int(
-        f"SELECT COUNT(*) FROM {stg}.expenses "
-        "WHERE method IS NOT NULL AND method NOT IN ('cash', 'instapay', 'wallet', 'cod', 'bank_transfer')"
-    )
-    checks.append(
-        SQLRuleCheckResult(
-            rule_id="SQL_VAL_CANONICAL_PAYMENT_METHODS",
-            category="Validity",
-            description="Staging payments & expenses use only canonical payment method codes",
-            passed=invalid_methods == 0,
-            violation_count=invalid_methods,
-            detail=f"{invalid_methods} non-canonical method rows",
+    def _val_sales() -> tuple[bool, int, str]:
+        neg_items = _scalar_int(
+            f"SELECT COUNT(*) FROM {ana}.fact_invoice_items "
+            "WHERE line_total < 0 OR unit_sale_price < 0 OR unit_cost_price < 0 OR quantity <= 0"
         )
-    )
+        neg_invs = _scalar_int(
+            f"SELECT COUNT(*) FROM {ana}.fact_invoices "
+            "WHERE total < 0 OR subtotal < 0 OR discount_amount < 0 OR paid_amount < 0"
+        )
+        total = neg_items + neg_invs
+        return total == 0, total, f"item_violations={neg_items} invoice_violations={neg_invs}"
 
-    phone_violations = 0
-    for tbl, col in TIER1_PHONE_TARGETS:
-        qt, qc = quote_ident(tbl), quote_ident(col)
-        phone_violations += _scalar_int(
-            f"SELECT COUNT(*) FROM {stg}.{qt} "
-            f"WHERE (_phone_valid IS TRUE AND ({qc} IS NULL OR {qc} !~ '^01[0125][0-9]{{8}}$')) "
-            f"OR (_phone_valid IS FALSE AND {qc} IS NOT NULL)"
+    def _val_methods() -> tuple[bool, int, str]:
+        invalid = _scalar_int(
+            f"SELECT COUNT(*) FROM {stg}.payments "
+            "WHERE method IS NOT NULL AND method NOT IN ('cash', 'instapay', 'wallet', 'cod', 'bank_transfer')"
+        ) + _scalar_int(
+            f"SELECT COUNT(*) FROM {stg}.expenses "
+            "WHERE method IS NOT NULL AND method NOT IN ('cash', 'instapay', 'wallet', 'cod', 'bank_transfer')"
         )
-    checks.append(
-        SQLRuleCheckResult(
-            rule_id="SQL_VAL_TIER1_PHONES",
-            category="Validity",
-            description="Valid staging phones match ^01[0125]\\d{8}$ and invalid placeholders are nulled",
-            passed=phone_violations == 0,
-            violation_count=phone_violations,
-            detail=f"{phone_violations} phone normalization inconsistencies across {len(TIER1_PHONE_TARGETS)} tables",
-        )
-    )
+        return invalid == 0, invalid, f"{invalid} non-canonical method rows"
 
-    # 4. Consistency: referential joins inside analytics + lineage coverage in dq_audit
-    orphan_joins = (
-        _scalar_int(
-            f"SELECT COUNT(*) FROM {ana}.fact_invoices fi LEFT JOIN {ana}.dim_customers dc "
-            "ON fi.customer_id = dc.customer_id WHERE fi.customer_id IS NOT NULL AND dc.customer_id IS NULL"
+    def _val_phones() -> tuple[bool, int, str]:
+        violations = 0
+        for tbl, col in TIER1_PHONE_TARGETS:
+            qt, qc = quote_ident(tbl), quote_ident(col)
+            violations += _scalar_int(
+                f"SELECT COUNT(*) FROM {stg}.{qt} "
+                f"WHERE (_phone_valid IS TRUE AND ({qc} IS NULL OR {qc} !~ '^01[0125][0-9]{{8}}$')) "
+                f"OR (_phone_valid IS FALSE AND {qc} IS NOT NULL)"
+            )
+        return (
+            violations == 0,
+            violations,
+            f"{violations} phone normalization inconsistencies across {len(TIER1_PHONE_TARGETS)} tables",
         )
-        + _scalar_int(
-            f"SELECT COUNT(*) FROM {ana}.fact_invoices fi LEFT JOIN {ana}.dim_branches db "
-            "ON fi.branch_id = db.branch_id WHERE fi.branch_id IS NOT NULL AND db.branch_id IS NULL"
-        )
-        + _scalar_int(
-            f"SELECT COUNT(*) FROM {ana}.fact_invoice_items fii LEFT JOIN {ana}.fact_invoices fi "
-            "ON fii.invoice_id = fi.invoice_id WHERE fii.invoice_id IS NOT NULL AND fi.invoice_id IS NULL"
-        )
-        + _scalar_int(
-            f"SELECT COUNT(*) FROM {ana}.fact_invoice_items fii LEFT JOIN {ana}.dim_products dp "
-            "ON fii.product_id = dp.product_id WHERE fii.product_id IS NOT NULL AND dp.product_id IS NULL"
-        )
-        + _scalar_int(
-            f"SELECT COUNT(*) FROM {ana}.fact_payments fp LEFT JOIN {ana}.fact_invoices fi "
-            "ON fp.invoice_id = fi.invoice_id WHERE fp.invoice_id IS NOT NULL AND fi.invoice_id IS NULL"
-        )
-    )
-    checks.append(
-        SQLRuleCheckResult(
-            rule_id="SQL_CONS_ANALYTICS_REFERENTIAL",
-            category="Consistency",
-            description="Zero orphan foreign keys across analytics fact-to-dimension & fact-to-fact joins",
-            passed=orphan_joins == 0,
-            violation_count=orphan_joins,
-            detail=f"{orphan_joins} orphan analytics references",
-        )
-    )
 
-    lineage_gaps = _scalar_int(
-        f"SELECT COUNT(*) FROM {ana}.fact_invoices fi "
-        "WHERE NOT EXISTS ("
-        "  SELECT 1 FROM dq_audit.lineage_links ll "
-        "  WHERE ll.batch_id = fi.etl_batch_id "
-        "    AND ll.entity_type = 'fact_invoices' "
-        "    AND ll.raw_pk = fi.raw_invoice_id::text"
-        ")"
-    )
-    checks.append(
-        SQLRuleCheckResult(
-            rule_id="SQL_CONS_LINEAGE_COVERAGE",
-            category="Consistency",
-            description="Every analytics.fact_invoices row has an auditable dq_audit.lineage_links record",
-            passed=lineage_gaps == 0,
-            violation_count=lineage_gaps,
-            detail=f"{lineage_gaps} fact_invoices rows missing lineage",
+    def _cons_ref() -> tuple[bool, int, str]:
+        orphans = (
+            _scalar_int(
+                f"SELECT COUNT(*) FROM {ana}.fact_invoices fi LEFT JOIN {ana}.dim_customers dc "
+                "ON fi.customer_id = dc.customer_id WHERE fi.customer_id IS NOT NULL AND dc.customer_id IS NULL"
+            )
+            + _scalar_int(
+                f"SELECT COUNT(*) FROM {ana}.fact_invoices fi LEFT JOIN {ana}.dim_branches db "
+                "ON fi.branch_id = db.branch_id WHERE fi.branch_id IS NOT NULL AND db.branch_id IS NULL"
+            )
+            + _scalar_int(
+                f"SELECT COUNT(*) FROM {ana}.fact_invoice_items fii LEFT JOIN {ana}.fact_invoices fi "
+                "ON fii.invoice_id = fi.invoice_id WHERE fii.invoice_id IS NOT NULL AND fi.invoice_id IS NULL"
+            )
+            + _scalar_int(
+                f"SELECT COUNT(*) FROM {ana}.fact_invoice_items fii LEFT JOIN {ana}.dim_products dp "
+                "ON fii.product_id = dp.product_id WHERE fii.product_id IS NOT NULL AND dp.product_id IS NULL"
+            )
+            + _scalar_int(
+                f"SELECT COUNT(*) FROM {ana}.fact_payments fp LEFT JOIN {ana}.fact_invoices fi "
+                "ON fp.invoice_id = fi.invoice_id WHERE fp.invoice_id IS NOT NULL AND fi.invoice_id IS NULL"
+            )
         )
-    )
+        return orphans == 0, orphans, f"{orphans} orphan analytics references"
+
+    def _cons_lineage() -> tuple[bool, int, str]:
+        gaps = _scalar_int(
+            f"SELECT COUNT(*) FROM {ana}.fact_invoices fi "
+            "WHERE NOT EXISTS ("
+            "  SELECT 1 FROM dq_audit.lineage_links ll "
+            "  WHERE ll.batch_id = fi.etl_batch_id "
+            "    AND ll.entity_type = 'fact_invoices' "
+            "    AND ll.raw_pk = fi.raw_invoice_id::text"
+            ")"
+        )
+        return gaps == 0, gaps, f"{gaps} fact_invoices rows missing lineage"
+
+    _run_rule("SQL_COMP_ANALYTICS_POPULATED", "Completeness", "All 11 star-schema analytics tables are non-empty", _comp_populated)
+    _run_rule("SQL_COMP_REQUIRED_FIELDS", "Completeness", "No blank invoice numbers, empty etl_batch_id, or null item invoice_id", _comp_required)
+    _run_rule("SQL_UNIQ_CONTINUOUS_DIM_DATES", "Uniqueness", "dim_dates forms a continuous gap-free calendar span", _uniq_dim_dates)
+    _run_rule("SQL_VAL_NONNEGATIVE_SALES", "Validity", "No negative line totals, invoice totals, prices, or non-positive quantities", _val_sales)
+    _run_rule("SQL_VAL_CANONICAL_PAYMENT_METHODS", "Validity", "Staging payments & expenses use only canonical payment method codes", _val_methods)
+    _run_rule("SQL_VAL_TIER1_PHONES", "Validity", "Valid staging phones match ^01[0125]\\d{8}$ and invalid placeholders are nulled", _val_phones)
+    _run_rule("SQL_CONS_ANALYTICS_REFERENTIAL", "Consistency", "Zero orphan foreign keys across analytics fact-to-dimension & fact-to-fact joins", _cons_ref)
+    _run_rule("SQL_CONS_LINEAGE_COVERAGE", "Consistency", "Every analytics.fact_invoices row has an auditable dq_audit.lineage_links record", _cons_lineage)
 
     return checks
 
@@ -1059,15 +1080,32 @@ def compare_before_after_diagnosis(
     def _is_raw_col_issue(issue_col: str | None) -> bool:
         return not (issue_col and (issue_col in _ENRICHMENT_COLUMNS or issue_col.startswith("_")))
 
+    def _issue_identity(issue: DQIssue) -> tuple[str, str, str, str]:
+        rec = str(issue.record_id) if issue.record_id is not None else ""
+        return (issue.issue_code, issue.table_name or "", issue.column_name or "", rec)
+
+    def _phone_record_key(issue: DQIssue) -> tuple[str, str, str]:
+        rec = str(issue.record_id) if issue.record_id is not None else ""
+        return (issue.table_name or "", issue.column_name or "", rec)
+
     before_by_code: Counter[str] = Counter(i.issue_code for i in before_report.issues)
+    before_keys: Counter[tuple[str, str, str, str]] = Counter()
+    dirty_before_phone_keys: Counter[tuple[str, str, str]] = Counter()
+
     after_raw_by_code: Counter[str] = Counter()
     after_total_by_code: Counter[str] = Counter()
+    after_raw_keys: Counter[tuple[str, str, str, str]] = Counter()
+    dirty_after_phone_keys: Counter[tuple[str, str, str]] = Counter()
+
     code_dim: dict[str, str] = {}
     code_tier: dict[str, str] = {}
 
     for issue in before_report.issues:
         code_dim.setdefault(issue.issue_code, issue.dimension)
         code_tier.setdefault(issue.issue_code, issue.repair_tier)
+        before_keys[_issue_identity(issue)] += 1
+        if issue.issue_code in _DIRTY_PHONE_FORMAT_CODES:
+            dirty_before_phone_keys[_phone_record_key(issue)] += 1
 
     after_raw_total = 0
     tier1_after_raw = 0
@@ -1078,6 +1116,9 @@ def compare_before_after_diagnosis(
         if _is_raw_col_issue(issue.column_name):
             after_raw_by_code[issue.issue_code] += 1
             after_raw_total += 1
+            after_raw_keys[_issue_identity(issue)] += 1
+            if issue.issue_code in _DIRTY_PHONE_FORMAT_CODES:
+                dirty_after_phone_keys[_phone_record_key(issue)] += 1
             if issue.repair_tier == "Tier 1 Auto":
                 tier1_after_raw += 1
 
@@ -1092,9 +1133,24 @@ def compare_before_after_diagnosis(
         if issue.issue_code in _TIER1_ARABIC_CLEAN_CODES and (issue.table_name, issue.column_name) in _TIER1_ARABIC_TARGET_PAIRS:
             tier1_scoped_remaining += 1
 
-    dirty_phones_resolved = sum(
-        max(0, before_by_code[c] - after_raw_by_code[c]) for c in _DIRTY_PHONE_FORMAT_CODES
-    )
+    # Match newly observed findings against exact prior finding identities before code aggregation
+    resolved_dirty_phone_record_keys = dirty_before_phone_keys - dirty_after_phone_keys
+    new_raw_keys = after_raw_keys - before_keys
+    shifted_nulled_by_code: Counter[str] = Counter()
+    new_regressions_by_code: Counter[str] = Counter()
+
+    for (code, tbl, col, rec), cnt in new_raw_keys.items():
+        if code == "EMPTY_OR_NULL":
+            avail = resolved_dirty_phone_record_keys[(tbl, col, rec)]
+            matched = min(cnt, avail)
+            if matched > 0:
+                resolved_dirty_phone_record_keys[(tbl, col, rec)] -= matched
+                shifted_nulled_by_code[code] += matched
+            unmatched = cnt - matched
+            if unmatched > 0:
+                new_regressions_by_code[code] += unmatched
+        else:
+            new_regressions_by_code[code] += cnt
 
     deltas: list[IssueCodeDelta] = []
     regressions = 0
@@ -1104,18 +1160,19 @@ def compare_before_after_diagnosis(
         a_tot = after_total_by_code[code]
         resolved = max(0, b_cnt - a_raw)
         net = a_raw - b_cnt
+        reg_cnt = new_regressions_by_code[code]
 
-        if a_raw == 0 and b_cnt > 0:
-            status: DeltaStatus = "RESOLVED"
+        if reg_cnt > 0:
+            status: DeltaStatus = "REGRESSION"
+            regressions += reg_cnt
+        elif code == "EMPTY_OR_NULL" and shifted_nulled_by_code[code] > 0:
+            status = "SHIFTED_NULLED"
+        elif a_raw == 0 and b_cnt > 0:
+            status = "RESOLVED"
         elif net < 0:
             status = "PARTIALLY_RESOLVED"
         elif net == 0 and a_tot > a_raw:
             status = "ENRICHMENT_ARTIFACT"
-        elif code == "EMPTY_OR_NULL" and 0 < net <= dirty_phones_resolved:
-            status = "SHIFTED_NULLED"
-        elif net > 0:
-            status = "REGRESSION"
-            regressions += 1
         else:
             status = "UNCHANGED_JUSTIFIED"
 
@@ -1300,7 +1357,11 @@ def render_docs_quality_summary(report: ValidationReport) -> str:
         (
             "2. **Safe Phone Nulling vs Fabrication:** Invalid phone strings (placeholders/masked strings/bad formats) "
             "are never guessed or overwritten with synthetic digits; replacing them with `NULL` (`_phone_valid = FALSE`) "
-            "eliminates invalid-format violations (`0` remaining) and shifts those counts cleanly to `EMPTY_OR_NULL`."
+            + (
+                "eliminates invalid-format violations (`0` remaining) and shifts those counts cleanly to `EMPTY_OR_NULL`."
+                if dirty_phone_remaining == 0
+                else f"leaves `{dirty_phone_remaining:,}` invalid-format phone violation(s) remaining (phone cleanup incomplete)."
+            )
         ),
         (
             "3. **Search-Normalized Keys (`name_normalized`):** Tier-1 enrichment adds normalized Arabic search keys "
@@ -1478,12 +1539,16 @@ def validate_post_repair(
     analytics_schema: str = "analytics",
     before_diagnosis: DiagnosisReport | None = None,
     after_diagnosis: DiagnosisReport | None = None,
+    require_consistent_snapshot: bool = True,
 ) -> ValidationReport:
     """
     Validate post-repair `staging` and star-schema `analytics` against `raw` baseline.
 
-    Strictly read-only: verifies Pandera contracts, SQL Completeness/Validity/Uniqueness/Consistency
-    assertions, historical price preservation, Tier-1 remediation resolution, and zero regressions.
+    Strictly read-only: rejects caller sessions with pending ORM state (`new`/`dirty`/`deleted`),
+    starts `REPEATABLE READ` on idle sessions (and rolls back that read transaction before
+    returning), requires `REPEATABLE READ` / `SERIALIZABLE` for active caller transactions
+    unless `require_consistent_snapshot=False`, verifies Pandera contracts, SQL assertions,
+    historical price/cardinality parity, diagnostic completeness, and zero regressions.
     """
     src = validate_schema_name(source_schema)
     stg = validate_schema_name(staging_schema)
@@ -1496,71 +1561,110 @@ def validate_post_repair(
     t0 = time.monotonic()
 
     def _execute(active_session: Session) -> ValidationReport:
-        if session is None:
+        if isinstance(active_session, Session) and (
+            active_session.new or active_session.dirty or active_session.deleted
+        ):
+            raise ValueError(
+                "validate_post_repair cannot run on a Session with pending ORM changes "
+                "(new/dirty/deleted) because savepoints flush pending ORM state."
+            )
+
+        started_tx = False
+        in_tx = getattr(active_session, "in_transaction", None)
+        is_active_tx = bool(callable(in_tx) and in_tx())
+        if not is_active_tx:
             begin_repeatable_read_sync(active_session)
+            started_tx = True
+        elif session is not None and require_consistent_snapshot:
+            iso_raw = active_session.execute(text("SHOW transaction_isolation")).scalar()
+            iso_norm = str(iso_raw or "").strip().lower()
+            if iso_norm not in {"repeatable read", "serializable"}:
+                raise ValueError(
+                    "Active caller transaction must use REPEATABLE READ or SERIALIZABLE isolation "
+                    f"for consistent snapshots (got {iso_raw!r}). Pass require_consistent_snapshot=False "
+                    "only when validating uncommitted caller transaction data."
+                )
 
-        pandera_results = _run_pandera_suite(active_session, stg, ana)
-        sql_checks = run_sql_validation_checks(
-            active_session,
-            staging_schema=stg,
-            analytics_schema=ana,
-        )
-        historical = check_historical_integrity(
-            active_session,
-            source_schema=src,
-            staging_schema=stg,
-            analytics_schema=ana,
-        )
-
-        before_rep = (
-            before_diagnosis
-            if before_diagnosis is not None
-            else run_diagnosis(session=active_session, schema=src)
-        )
-        after_rep = (
-            after_diagnosis
-            if after_diagnosis is not None
-            else run_diagnosis(session=active_session, schema=stg)
-        )
-        comparison = compare_before_after_diagnosis(before_rep, after_rep)
-
-        failure_reasons: list[str] = []
-        for pr in pandera_results:
-            if not pr.passed:
-                failure_reasons.append(f"Pandera failed: {pr.schema_name}.{pr.table_name} ({pr.error})")
-        for chk in sql_checks:
-            if not chk.passed:
-                failure_reasons.append(f"SQL assertion failed: {chk.rule_id} ({chk.detail})")
-        if not historical.passed:
-            failure_reasons.append(
-                f"Historical integrity failed: raw-stg diffs={historical.raw_staging_price_diffs}, "
-                f"raw-ana diffs={historical.raw_analytics_price_diffs}, parity={historical.row_count_parity_ok}"
+        try:
+            pandera_results = _run_pandera_suite(active_session, stg, ana)
+            sql_checks = run_sql_validation_checks(
+                active_session,
+                staging_schema=stg,
+                analytics_schema=ana,
             )
-        if comparison.tier1_scoped_remaining > 0:
-            failure_reasons.append(
-                f"Targeted Tier-1 issues still remain: {comparison.tier1_scoped_remaining}"
-            )
-        if comparison.tier1_after_raw_columns > comparison.tier1_before:
-            failure_reasons.append(
-                f"Overall Tier-1 issues increased: {comparison.tier1_before} -> {comparison.tier1_after_raw_columns}"
-            )
-        if comparison.regressions_detected > 0:
-            failure_reasons.append(
-                f"Diagnostic regressions detected: {comparison.regressions_detected}"
+            historical = check_historical_integrity(
+                active_session,
+                source_schema=src,
+                staging_schema=stg,
+                analytics_schema=ana,
             )
 
-        return ValidationReport(
-            source_schema=src,
-            staging_schema=stg,
-            analytics_schema=ana,
-            duration_seconds=round(time.monotonic() - t0, 4),
-            passed=len(failure_reasons) == 0,
-            pandera_results=pandera_results,
-            sql_checks=sql_checks,
-            historical_integrity=historical,
-            comparison=comparison,
-            failure_reasons=failure_reasons,
-        )
+            before_rep = (
+                before_diagnosis
+                if before_diagnosis is not None
+                else run_diagnosis(session=active_session, schema=src)
+            )
+            after_rep = (
+                after_diagnosis
+                if after_diagnosis is not None
+                else run_diagnosis(session=active_session, schema=stg)
+            )
+            if before_rep.schema_name != src or after_rep.schema_name != stg:
+                raise ValueError(
+                    "Diagnosis reports must match the requested schemas: "
+                    f"before={before_rep.schema_name!r} expected {src!r}, "
+                    f"after={after_rep.schema_name!r} expected {stg!r}."
+                )
+            comparison = compare_before_after_diagnosis(before_rep, after_rep)
+
+            failure_reasons: list[str] = []
+            if before_rep.errors:
+                failure_reasons.append(
+                    f"Diagnosis incomplete for '{src}': {len(before_rep.errors)} scanner error(s)"
+                )
+            if after_rep.errors:
+                failure_reasons.append(
+                    f"Diagnosis incomplete for '{stg}': {len(after_rep.errors)} scanner error(s)"
+                )
+            for pr in pandera_results:
+                if not pr.passed:
+                    failure_reasons.append(f"Pandera failed: {pr.schema_name}.{pr.table_name} ({pr.error})")
+            for chk in sql_checks:
+                if not chk.passed:
+                    failure_reasons.append(f"SQL assertion failed: {chk.rule_id} ({chk.detail})")
+            if not historical.passed:
+                failure_reasons.append(
+                    f"Historical integrity failed: raw-stg diffs={historical.raw_staging_price_diffs}, "
+                    f"raw-ana diffs={historical.raw_analytics_price_diffs}, parity={historical.row_count_parity_ok}"
+                )
+            if comparison.tier1_scoped_remaining > 0:
+                failure_reasons.append(
+                    f"Targeted Tier-1 issues still remain: {comparison.tier1_scoped_remaining}"
+                )
+            if comparison.tier1_after_raw_columns > comparison.tier1_before:
+                failure_reasons.append(
+                    f"Overall Tier-1 issues increased: {comparison.tier1_before} -> {comparison.tier1_after_raw_columns}"
+                )
+            if comparison.regressions_detected > 0:
+                failure_reasons.append(
+                    f"Diagnostic regressions detected: {comparison.regressions_detected}"
+                )
+
+            return ValidationReport(
+                source_schema=src,
+                staging_schema=stg,
+                analytics_schema=ana,
+                duration_seconds=round(time.monotonic() - t0, 4),
+                passed=len(failure_reasons) == 0,
+                pandera_results=pandera_results,
+                sql_checks=sql_checks,
+                historical_integrity=historical,
+                comparison=comparison,
+                failure_reasons=failure_reasons,
+            )
+        finally:
+            if session is not None and started_tx:
+                active_session.rollback()
 
     if session is not None:
         return _execute(session)
