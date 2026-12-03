@@ -1,0 +1,343 @@
+# analytics/_common.py
+"""
+Shared read-only `analytics` snapshot helpers, scalar coercion, and invoice scoping
+for Phase 4 analytics modules.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any, TypeVar
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from data_quality.rules._utils import quote_ident
+from db.connection import get_app_session
+from db.queries import begin_repeatable_read_sync, validate_schema_name
+from etl.transform import _to_decimal, compute_is_valid_order
+
+_T = TypeVar("_T")
+
+ANALYTICS_READ_SCHEMAS: frozenset[str] = frozenset({"analytics"})
+MONEY_SCALE = Decimal("0.01")
+PCT_SCALE = Decimal("0.0001")
+SHARE_SCALE = Decimal("0.01")
+
+
+def validate_analytics_schema(analytics_schema: str) -> str:
+    """Enforce read access strictly to the `analytics` star schema."""
+    safe = validate_schema_name(analytics_schema)
+    if safe not in ANALYTICS_READ_SCHEMAS:
+        raise PermissionError(
+            f"Analytics engine may only query {sorted(ANALYTICS_READ_SCHEMAS)}, got {safe!r}"
+        )
+    return safe
+
+
+def is_missing_scalar(val: Any) -> bool:
+    """Normalize None and pandas/numpy NA scalars (`pd.NaT`, `pd.NA`, `np.nan`)."""
+    if val is None:
+        return True
+    if isinstance(val, (list, tuple, dict, set)):
+        return False
+    try:
+        res = pd.isna(val)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(res, (bool, np.bool_)) and bool(res)
+
+
+def to_optional_int(val: Any) -> int | None:
+    """Convert scalar to int while preserving `0` and turning NA/blank strings into None."""
+    if is_missing_scalar(val):
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    return int(val)
+
+
+def to_optional_date(val: Any) -> date | None:
+    """Coerce date/datetime/Timestamp/ISO string cleanly, returning None on NA/blank."""
+    if is_missing_scalar(val):
+        return None
+    if isinstance(val, pd.Timestamp):
+        return val.date()
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return None
+        try:
+            return date.fromisoformat(stripped)
+        except ValueError:
+            return datetime.fromisoformat(stripped).date()
+    raise TypeError(f"Unsupported date value type: {type(val).__name__}")
+
+
+def to_clean_decimal(val: Any, default: Decimal = Decimal(0)) -> Decimal:
+    """Coerce numeric scalar to finite `Decimal`, treating NA/blank strings as `default`."""
+    if is_missing_scalar(val):
+        return default
+    if isinstance(val, str) and not val.strip():
+        return default
+    dec = _to_decimal(val, default=default)
+    if not dec.is_finite():
+        raise ValueError(f"Numeric value must be finite, got {val!r}")
+    return dec
+
+
+def normalize_id_tuple(val: Any) -> tuple[int, ...] | None:
+    """Deduplicate an optional sequence of integer IDs while preserving `0`."""
+    if val is None:
+        return None
+    seen: list[int] = []
+    for item in val:
+        parsed = to_optional_int(item)
+        if parsed is not None and parsed not in seen:
+            seen.append(parsed)
+    return tuple(seen)
+
+
+def records_from_input(
+    data: Sequence[Mapping[str, Any]] | pd.DataFrame | None,
+) -> list[dict[str, Any]]:
+    """Normalize sequence of mappings or DataFrame into a list of dicts."""
+    if data is None:
+        return []
+    if isinstance(data, pd.DataFrame):
+        if data.empty:
+            return []
+        return data.to_dict(orient="records")
+    return [dict(row) for row in data]
+
+
+def df_from_models(models: Sequence[BaseModel], model_cls: type[BaseModel]) -> pd.DataFrame:
+    """Build a DataFrame matching `model_cls` field order even when `models` is empty."""
+    cols = list(model_cls.model_fields)
+    if not models:
+        return pd.DataFrame(columns=cols)
+    return pd.DataFrame([m.model_dump() for m in models], columns=cols)
+
+
+def execute_in_readonly_snapshot(
+    session: Session | None,
+    *,
+    require_consistent_snapshot: bool,
+    fn: Callable[[Session], _T],
+) -> _T:
+    """
+    Execute `fn(active_session)` inside a read-only `REPEATABLE READ` snapshot.
+
+    Uses `get_app_session()` when `session is None`, validates non-autocommit
+    consistent snapshot settings on active caller transactions when
+    `require_consistent_snapshot=True`, and rolls back self-started idle
+    transactions in `finally:`.
+    """
+
+    def _run(active_session: Session) -> _T:
+        if isinstance(active_session, Session) and (
+            active_session.new or active_session.dirty or active_session.deleted
+        ):
+            raise ValueError(
+                "Analytics engine cannot run on a Session with pending ORM changes "
+                "(new/dirty/deleted) because queries may trigger autoflush."
+            )
+
+        in_tx_fn = getattr(active_session, "in_transaction", None)
+        is_active_tx = bool(callable(in_tx_fn) and in_tx_fn())
+        if not is_active_tx and isinstance(active_session, Session):
+            try:
+                bind = active_session.get_bind()
+                in_conn_tx = getattr(bind, "in_transaction", None)
+                if callable(in_conn_tx) and in_conn_tx():
+                    is_active_tx = True
+            except SQLAlchemyError:
+                pass
+
+        started_tx = False
+        try:
+            if not is_active_tx:
+                started_tx = True
+                begin_repeatable_read_sync(active_session)
+                active_session.execute(text("SET TRANSACTION READ ONLY"))
+            elif session is not None and require_consistent_snapshot:
+                if isinstance(active_session, Session):
+                    conn = active_session.connection()
+                    get_iso = getattr(conn, "get_isolation_level", None)
+                    conn_iso = get_iso() if callable(get_iso) else None
+                    if isinstance(conn_iso, str) and conn_iso.strip().upper() == "AUTOCOMMIT":
+                        raise ValueError(
+                            "Active caller transaction cannot run in AUTOCOMMIT mode for "
+                            "consistent snapshots."
+                        )
+                    raw_conn = getattr(conn, "connection", None)
+                    driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
+                    if getattr(driver_conn, "autocommit", None) is True:
+                        raise ValueError(
+                            "Active caller DBAPI connection has autocommit=True and cannot "
+                            "hold a single consistent snapshot."
+                        )
+                iso_raw = active_session.execute(text("SHOW transaction_isolation")).scalar()
+                ro_raw = active_session.execute(text("SHOW transaction_read_only")).scalar()
+                iso_norm = str(iso_raw or "").strip().lower()
+                ro_norm = str(ro_raw or "").strip().lower()
+                if iso_norm not in {"repeatable read", "serializable"} or ro_norm != "on":
+                    raise ValueError(
+                        "Active caller transaction must use REPEATABLE READ or SERIALIZABLE "
+                        "isolation with READ ONLY mode for consistent snapshots "
+                        f"(got isolation={iso_raw!r}, read_only={ro_raw!r}). "
+                        "Pass require_consistent_snapshot=False only when reading inside an "
+                        "uncommitted caller transaction."
+                    )
+            return fn(active_session)
+        finally:
+            if started_tx:
+                rollback_fn = getattr(active_session, "rollback", None)
+                if callable(rollback_fn):
+                    rollback_fn()
+
+    if session is not None:
+        return _run(session)
+    with get_app_session() as own_session:
+        return _run(own_session)
+
+
+def load_customer_and_invoice_tables(
+    session: Session,
+    analytics_schema: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load strictly non-PII `dim_customers` and `fact_invoices` projections."""
+    safe = validate_analytics_schema(analytics_schema)
+    q = quote_ident(safe)
+
+    customers = [
+        dict(r)
+        for r in session.execute(
+            text(
+                f"SELECT customer_id, raw_customer_id, phone_valid, "
+                f"is_duplicate_suspect, archived, created_cairo_date "
+                f"FROM {q}.dim_customers ORDER BY customer_id"
+            )
+        )
+        .mappings()
+        .all()
+    ]
+    invoices = [
+        dict(r)
+        for r in session.execute(
+            text(
+                f"SELECT invoice_id, customer_id, branch_id, status, is_draft, "
+                f"is_valid_order, subtotal, discount_amount, total, paid_amount, "
+                f"remaining_amount, cairo_date "
+                f"FROM {q}.fact_invoices ORDER BY invoice_id"
+            )
+        )
+        .mappings()
+        .all()
+    ]
+    return customers, invoices
+
+
+def normalize_customer_metadata(
+    customers: Sequence[Mapping[str, Any]] | pd.DataFrame | None,
+) -> dict[int, dict[str, Any]]:
+    """Index customer non-PII metadata flags (`archived`, `is_duplicate_suspect`) by `customer_id`."""
+    meta: dict[int, dict[str, Any]] = {}
+    for row in records_from_input(customers):
+        cid = to_optional_int(row.get("customer_id"))
+        if cid is None:
+            cid = to_optional_int(row.get("id"))
+        if cid is None:
+            continue
+        meta[cid] = {
+            "customer_id": cid,
+            "is_duplicate_suspect": bool(row.get("is_duplicate_suspect", False)),
+            "archived": bool(row.get("archived", False)),
+            "phone_valid": (
+                None if is_missing_scalar(row.get("phone_valid")) else bool(row.get("phone_valid"))
+            ),
+            "created_cairo_date": to_optional_date(row.get("created_cairo_date")),
+        }
+    return meta
+
+
+def filter_customer_invoices(
+    invoices: Sequence[Mapping[str, Any]] | pd.DataFrame,
+    customer_meta: Mapping[int, dict[str, Any]],
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    as_of_date: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+    include_cancelled: bool = False,
+    include_archived: bool = False,
+) -> list[dict[str, Any]]:
+    """Normalize and filter `fact_invoices` rows for customer analytics."""
+    branch_set = set(branch_ids) if branch_ids is not None else None
+    effective_to = (
+        min(date_to, as_of_date)
+        if date_to is not None and as_of_date is not None
+        else (as_of_date if as_of_date is not None else date_to)
+    )
+
+    scoped: list[dict[str, Any]] = []
+    seen_invoice_ids: set[int] = set()
+
+    for raw_inv in records_from_input(invoices):
+        inv_id = to_optional_int(raw_inv.get("invoice_id"))
+        if inv_id is None:
+            inv_id = to_optional_int(raw_inv.get("id"))
+        if inv_id is None or inv_id in seen_invoice_ids:
+            continue
+        seen_invoice_ids.add(inv_id)
+
+        cid = to_optional_int(raw_inv.get("customer_id"))
+        if cid is None:
+            continue
+
+        c_meta = customer_meta.get(cid)
+        if not include_archived and c_meta is not None and c_meta["archived"]:
+            continue
+
+        is_valid_raw = raw_inv.get("is_valid_order")
+        is_valid = (
+            bool(is_valid_raw)
+            if not is_missing_scalar(is_valid_raw)
+            else compute_is_valid_order(raw_inv.get("status"), raw_inv.get("is_draft"))
+        )
+        if not include_cancelled and not is_valid:
+            continue
+
+        cdate = to_optional_date(raw_inv.get("cairo_date"))
+        if cdate is None:
+            continue
+        if date_from is not None and cdate < date_from:
+            continue
+        if effective_to is not None and cdate > effective_to:
+            continue
+
+        branch_id = to_optional_int(raw_inv.get("branch_id"))
+        if branch_set is not None and (branch_id is None or branch_id not in branch_set):
+            continue
+
+        scoped.append(
+            {
+                "invoice_id": inv_id,
+                "customer_id": cid,
+                "branch_id": branch_id,
+                "cairo_date": cdate,
+                "is_valid_order": is_valid,
+                "total": to_clean_decimal(raw_inv.get("total")).quantize(MONEY_SCALE),
+            }
+        )
+    return scoped
