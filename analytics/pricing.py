@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session
 
 from config.logging_config import get_logger, log_execution
 from data_quality.rules._utils import quote_ident
-from db.connection import get_session
+from db.connection import get_app_session
 from db.queries import begin_repeatable_read_sync, validate_schema_name
 from etl.transform import (
     MARGIN_BAND_HIGH,
@@ -216,10 +216,28 @@ def _execute_in_readonly_snapshot(
         started_tx = False
         try:
             if not is_active_tx:
-                begin_repeatable_read_sync(active_session)
+                # Set ownership before Session.connection() so pool-timeout/checkout
+                # failures roll back any logical transaction started on the session.
                 started_tx = True
+                begin_repeatable_read_sync(active_session)
                 active_session.execute(text("SET TRANSACTION READ ONLY"))
             elif session is not None and require_consistent_snapshot:
+                if isinstance(active_session, Session):
+                    conn = active_session.connection()
+                    get_iso = getattr(conn, "get_isolation_level", None)
+                    conn_iso = get_iso() if callable(get_iso) else None
+                    if isinstance(conn_iso, str) and conn_iso.strip().upper() == "AUTOCOMMIT":
+                        raise ValueError(
+                            "Active caller transaction cannot run in AUTOCOMMIT mode for "
+                            "consistent snapshots."
+                        )
+                    raw_conn = getattr(conn, "connection", None)
+                    driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
+                    if getattr(driver_conn, "autocommit", None) is True:
+                        raise ValueError(
+                            "Active caller DBAPI connection has autocommit=True and cannot "
+                            "hold a single consistent snapshot."
+                        )
                 iso_raw = active_session.execute(text("SHOW transaction_isolation")).scalar()
                 ro_raw = active_session.execute(text("SHOW transaction_read_only")).scalar()
                 iso_norm = str(iso_raw or "").strip().lower()
@@ -241,7 +259,7 @@ def _execute_in_readonly_snapshot(
 
     if session is not None:
         return _run(session)
-    with get_session() as own_session:
+    with get_app_session() as own_session:
         return _run(own_session)
 
 
@@ -811,7 +829,7 @@ def analyze_pricing_from_records(
         cat_name = _to_optional_str(raw_prod.get("category_name"))
         if cat_name is None:
             cat_name = _to_optional_str(raw_prod.get("suggested_category"))
-        if cat_filter is not None and (cat_name is None or cat_name not in cat_filter):
+        if cat_filter is not None and (cat_name is None or cat_name.strip() not in cat_filter):
             continue
 
         cat_sale_raw = _to_optional_sale_price(raw_prod.get("sale_price"))
@@ -828,34 +846,50 @@ def analyze_pricing_from_records(
         hist_rev = Decimal("0.00")
         hist_cost = Decimal("0.00")
         hist_margin = Decimal("0.00")
+        priced_units = Decimal("0.000")
+        priced_rev = Decimal("0.00")
         unit_prices: list[Decimal] = []
+        # Deterministic ordering: dated rows strictly after undated rows, broken by item_id then input index.
+        priced_entries: list[tuple[tuple[int, date, int, int], Decimal]] = []
         altered_lines = 0
         override_lines = 0
 
-        for it in prod_items:
+        for idx, it in enumerate(prod_items):
             qty = it["quantity"]
-            u_sale = it["unit_sale_price"]
+            u_sale_raw = it["unit_sale_price_raw"]
             u_cost = it["unit_cost_price"]
             units_sold += qty
-            hist_rev += u_sale * qty
+            hist_rev += it["line_total"]
             hist_cost += u_cost * qty
             hist_margin += it["margin_amount"]
-            unit_prices.append(u_sale)
-            if abs(u_sale - cat_sale) > PRICE_VARIANCE_TOLERANCE:
-                altered_lines += 1
+            if u_sale_raw is not None:
+                priced_units += qty
+                priced_rev += u_sale_raw * qty
+                unit_prices.append(u_sale_raw)
+                cdate = it["cairo_date"]
+                item_id = it["invoice_item_id"]
+                order_key = (
+                    1 if cdate is not None else 0,
+                    cdate if cdate is not None else date.min,
+                    item_id if item_id is not None else -1,
+                    idx,
+                )
+                priced_entries.append((order_key, u_sale_raw))
+                if abs(u_sale_raw - cat_sale) > PRICE_VARIANCE_TOLERANCE:
+                    altered_lines += 1
             if it["price_override_reason"]:
                 override_lines += 1
 
-        if line_count > 0:
-            if units_sold > Decimal("0.000"):
-                avg_hist_price = (hist_rev / units_sold).quantize(MONEY_SCALE)
+        if unit_prices:
+            if priced_units > Decimal("0.000"):
+                avg_hist_price = (priced_rev / priced_units).quantize(MONEY_SCALE)
             else:
-                avg_hist_price = (sum(unit_prices, Decimal("0.00")) / Decimal(line_count)).quantize(
-                    MONEY_SCALE
-                )
+                avg_hist_price = (
+                    sum(unit_prices, Decimal("0.00")) / Decimal(len(unit_prices))
+                ).quantize(MONEY_SCALE)
             min_hist_price = min(unit_prices).quantize(MONEY_SCALE)
             max_hist_price = max(unit_prices).quantize(MONEY_SCALE)
-            latest_hist_price = unit_prices[-1].quantize(MONEY_SCALE)
+            latest_hist_price = max(priced_entries, key=lambda pair: pair[0])[1].quantize(MONEY_SCALE)
             var_amt = (cat_sale - avg_hist_price).quantize(MONEY_SCALE)
             var_pct = (
                 ((var_amt / avg_hist_price) * Decimal(100)).quantize(SHARE_SCALE)
@@ -1107,25 +1141,33 @@ def simulate_price_scenario_from_records(
             continue
 
         base_price_raw = _to_optional_sale_price(raw_prod.get("sale_price"))
-        base_cost = _to_clean_decimal(raw_prod.get("cost_price")).quantize(MONEY_SCALE)
-        base_price = base_price_raw if base_price_raw is not None else Decimal("0.00")
+        # Clamp negative catalog values symmetrically on both baseline and simulated sides
+        # so zero-delta scenarios never emit spurious profit/revenue deltas.
+        base_cost = max(
+            Decimal("0.00"),
+            _to_clean_decimal(raw_prod.get("cost_price")).quantize(MONEY_SCALE),
+        )
+        base_price = (
+            max(Decimal("0.00"), base_price_raw) if base_price_raw is not None else Decimal("0.00")
+        )
+        base_price_eval = None if base_price_raw is None else base_price
 
         hist_qty = hist_qty_by_product.get(pid, Decimal("0.000")).quantize(QTY_SCALE)
         uses_fallback = hist_qty <= Decimal("0.000")
         base_qty = Decimal("1.000") if uses_fallback else hist_qty
 
-        base_metrics = compute_margin_metrics(base_price_raw, base_cost, base_qty)
+        base_metrics = compute_margin_metrics(base_price_eval, base_cost, base_qty)
         sim_price = max(Decimal("0.00"), (base_price * price_factor).quantize(MONEY_SCALE))
         sim_cost = max(Decimal("0.00"), (base_cost * cost_factor).quantize(MONEY_SCALE))
         sim_qty = max(Decimal("0.000"), (base_qty * qty_factor).quantize(QTY_SCALE))
 
-        sim_price_input = None if base_price_raw is None and delta_p == Decimal(0) else sim_price
+        sim_price_input = None if base_price_raw is None else sim_price
         sim_metrics = compute_margin_metrics(sim_price_input, sim_cost, sim_qty)
 
         base_rev = (base_price * base_qty).quantize(MONEY_SCALE)
         sim_rev = (sim_price * sim_qty).quantize(MONEY_SCALE)
-        base_profit = ((base_price - base_cost) * base_qty).quantize(MONEY_SCALE)
-        sim_profit = ((sim_price - sim_cost) * sim_qty).quantize(MONEY_SCALE)
+        base_profit = base_metrics.margin_amount
+        sim_profit = sim_metrics.margin_amount
 
         if base_metrics.margin_pct is not None and sim_metrics.margin_pct is not None:
             margin_pct_delta = (sim_metrics.margin_pct - base_metrics.margin_pct).quantize(PCT_SCALE)

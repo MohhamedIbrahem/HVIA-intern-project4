@@ -18,7 +18,7 @@ import hashlib
 import json
 from datetime import date
 from decimal import Decimal
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -377,6 +377,131 @@ class TestMarginBandsAndCatalogVariance:
         report = analyze_pricing_from_records(products, items, ())
         assert report.products[0].catalog_price_altered is False
 
+    def test_category_whitespace_missing_unit_price_line_total_and_latest_date_order(self):
+        products = [
+            {
+                "product_id": 21,
+                "sku": "SYN-CAT-21",
+                "name": "منتج تغليف",
+                "category_name": " Packaging ",
+                "sale_price": Decimal("100.00"),
+                "cost_price": Decimal("50.00"),
+            },
+            {
+                "product_id": 22,
+                "sku": "SYN-ZERO-22",
+                "name": "منتج بسعر مسجل صفر",
+                "category_name": "Packaging",
+                "sale_price": Decimal("100.00"),
+                "cost_price": Decimal("40.00"),
+            },
+        ]
+        # Out-of-order items: undated row, Jan 20 row, earlier Jan 10 row appended LAST,
+        # plus missing-price row (unit_sale_price=None) with override reason,
+        # plus divergent line_total=25 vs qty*unit_sale=3*10=30.
+        items = [
+            {
+                "invoice_item_id": 301,
+                "invoice_id": 1,
+                "product_id": 21,
+                "quantity": Decimal("2.000"),
+                "unit_sale_price": Decimal("100.00"),
+                "unit_cost_price": Decimal("50.00"),
+                "line_total": Decimal("200.00"),
+                "is_valid_order": True,
+                "cairo_date": None,
+                "price_override_reason": "",
+            },
+            {
+                "invoice_item_id": 302,
+                "invoice_id": 2,
+                "product_id": 21,
+                "quantity": Decimal("3.000"),
+                "unit_sale_price": Decimal("10.00"),
+                "unit_cost_price": Decimal("5.00"),
+                "line_total": Decimal("25.00"),  # Recorded rebate/adjustment differs from 3*10
+                "is_valid_order": True,
+                "cairo_date": date(2026, 1, 20),
+                "price_override_reason": "",
+            },
+            {
+                "invoice_item_id": 303,
+                "invoice_id": 3,
+                "product_id": 21,
+                "quantity": Decimal("1.000"),
+                "unit_sale_price": None,  # Missing unit price must NOT pull avg down or flag price diff
+                "unit_cost_price": Decimal("50.00"),
+                "line_total": Decimal("0.00"),
+                "is_valid_order": True,
+                "cairo_date": date(2026, 1, 19),
+                "price_override_reason": "Missing price logged",
+            },
+            {
+                "invoice_item_id": 300,
+                "invoice_id": 4,
+                "product_id": 21,
+                "quantity": Decimal("1.000"),
+                "unit_sale_price": Decimal("100.00"),
+                "unit_cost_price": Decimal("50.00"),
+                "line_total": Decimal("100.00"),
+                "is_valid_order": True,
+                "cairo_date": date(2026, 1, 10),  # Older than Jan 20, even though appended after
+                "price_override_reason": "",
+            },
+            {
+                "invoice_item_id": 304,
+                "invoice_id": 5,
+                "product_id": 22,
+                "quantity": Decimal("1.000"),
+                "unit_sale_price": Decimal("0.00"),  # Explicit 0.00 must still count
+                "unit_cost_price": Decimal("40.00"),
+                "line_total": Decimal("0.00"),
+                "is_valid_order": True,
+                "cairo_date": date(2026, 1, 12),
+                "price_override_reason": "",
+            },
+        ]
+        # Category filter with trimmed "Packaging" matches " Packaging " product
+        filtered = analyze_pricing_from_records(
+            products,
+            items,
+            (),
+            pricing_filter=PricingFilter(category_names=["Packaging"], product_ids=[21]),
+        )
+        assert len(filtered.products) == 1
+        p21 = filtered.products[0]
+        assert p21.historical_line_count == 4
+        assert p21.historical_units_sold == Decimal("7.000")
+        assert p21.override_line_count == 1
+        assert p21.altered_line_count == 1  # Only Jan 20 (10.00 != 100.00); missing-price row excluded
+        # Booked historical_revenue uses line_total: 200 + 25 + 0 + 100 = 325.00
+        assert p21.historical_revenue == Decimal("325.00")
+        band_total_rev = sum(b.total_revenue for b in filtered.historical_band_summary)
+        assert p21.historical_revenue == band_total_rev
+        # Weighted avg unit price uses priced units only: (2*100 + 3*10 + 1*100) / 6 = 55.00
+        assert p21.historical_avg_sale_price == Decimal("55.00")
+        assert p21.historical_min_sale_price == Decimal("10.00")
+        # Latest price ordered by cairo_date -> Jan 20 (10.00), NOT Jan 10 (100.00)
+        assert p21.latest_historical_sale_price == Decimal("10.00")
+
+        # Product 22 explicit 0.00 unit price still counts in unit stats and flags alteration
+        rep_all = analyze_pricing_from_records(products, items, ())
+        p22 = {p.product_id: p for p in rep_all.products}[22]
+        assert p22.historical_avg_sale_price == Decimal("0.00")
+        assert p22.altered_line_count == 1
+        assert p22.catalog_price_altered is True
+
+        # Missing-only unit price produces None price stats while counting overrides
+        p_missing_only = analyze_pricing_from_records(
+            [products[0]],
+            [items[2]],
+            (),
+        ).products[0]
+        assert p_missing_only.historical_avg_sale_price is None
+        assert p_missing_only.latest_historical_sale_price is None
+        assert p_missing_only.override_line_count == 1
+        assert p_missing_only.catalog_price_altered is True
+
 
 class TestDiscountImpactAndEdgeCases:
     """Verify discount impact ratios, zero-subtotal safety, NaT/NA handling, and id=0."""
@@ -643,6 +768,73 @@ class TestWhatIfSimulation:
                 elasticity=float("nan"),
             )
 
+    def test_simulation_negative_inputs_consistent_and_missing_vs_zero_price(self):
+        products = [
+            {
+                "product_id": 60,
+                "sku": "SYN-NEG-60",
+                "name": "منتج تكلفة سالبة",
+                "sale_price": Decimal("10.00"),
+                "cost_price": Decimal("-2.00"),
+            },
+            {
+                "product_id": 61,
+                "sku": "SYN-NONE-61",
+                "name": "منتج بدون سعر",
+                "sale_price": None,
+                "cost_price": Decimal("60.00"),
+            },
+            {
+                "product_id": 62,
+                "sku": "SYN-ZERO-62",
+                "name": "منتج سعر صفر صريح",
+                "sale_price": Decimal("0.00"),
+                "cost_price": Decimal("60.00"),
+            },
+        ]
+        # Zero-delta on negative cost must yield 0.00 delta cleanly (clamped symmetrically)
+        rep_zero_delta = simulate_price_scenario_from_records(
+            products,
+            (),
+            (),
+            product_ids=[60],
+            price_delta_pct=0,
+            cost_delta_pct=0,
+            elasticity=0.0,
+        )
+        i60 = rep_zero_delta.items[0]
+        assert i60.baseline_cost_price == Decimal("0.00")
+        assert i60.simulated_cost_price == Decimal("0.00")
+        assert i60.profit_delta == Decimal("0.00")
+        assert i60.price_delta_amount == Decimal("0.00")
+        assert i60.unit_margin_delta == Decimal("0.00")
+
+        # +10% price change: missing sale_price remains None in margin calc; explicit 0.00 preserves loss
+        rep_missing = simulate_price_scenario_from_records(
+            products,
+            (),
+            (),
+            product_ids=[61, 62],
+            price_delta_pct=10,
+            cost_delta_pct=10,
+            elasticity=0.0,
+        )
+        by_id = {i.product_id: i for i in rep_missing.items}
+        assert by_id[61].baseline_unit_margin == Decimal("0.00")
+        assert by_id[61].simulated_unit_margin == Decimal("0.00")
+        assert by_id[61].baseline_profit == Decimal("0.00")
+        assert by_id[61].simulated_profit == Decimal("0.00")
+        assert by_id[61].profit_delta == Decimal("0.00")
+        assert by_id[61].unit_margin_delta == Decimal("0.00")
+        assert by_id[61].simulated_margin_pct is None
+
+        assert by_id[62].baseline_unit_margin == Decimal("-60.00")
+        assert by_id[62].simulated_unit_margin == Decimal("-66.00")
+        assert by_id[62].baseline_profit == Decimal("-60.00")
+        assert by_id[62].simulated_profit == Decimal("-66.00")
+        assert by_id[62].profit_delta == Decimal("-6.00")
+        assert by_id[62].simulated_margin_pct is None
+
 
 # ---------------------------------------------------------------------------
 # Unit Tests — Schema, Pending-ORM, Snapshot Guards & Lazy Exports
@@ -697,6 +889,21 @@ class TestGuardsAndLazyExports:
         with pytest.raises(ValueError, match="READ ONLY"):
             analyze_pricing(session=mock_session, require_consistent_snapshot=True)
 
+        # AUTOCOMMIT isolation level or DBAPI autocommit=True rejected
+        auto_conn = MagicMock()
+        auto_conn.get_isolation_level.return_value = "AUTOCOMMIT"
+        mock_session.connection.return_value = auto_conn
+        mock_session.execute.side_effect = None
+        with pytest.raises(ValueError, match="AUTOCOMMIT"):
+            analyze_pricing(session=mock_session, require_consistent_snapshot=True)
+
+        dbapi_auto_conn = MagicMock()
+        dbapi_auto_conn.get_isolation_level.return_value = "REPEATABLE READ"
+        dbapi_auto_conn.connection.driver_connection.autocommit = True
+        mock_session.connection.return_value = dbapi_auto_conn
+        with pytest.raises(ValueError, match="autocommit=True"):
+            analyze_pricing(session=mock_session, require_consistent_snapshot=True)
+
     def test_idle_session_starts_repeatable_read_read_only_and_rolls_back(self):
         mock_session = MagicMock(spec=Session)
         mock_session.new = set()
@@ -707,7 +914,7 @@ class TestGuardsAndLazyExports:
         mock_bind.in_transaction.return_value = False
         mock_session.get_bind.return_value = mock_bind
 
-        # First execute is SET TRANSACTION READ ONLY, then 3 queries raising on first select
+        # First execute is SET TRANSACTION READ ONLY, second raises on catalog SELECT
         mock_session.execute.side_effect = [MagicMock(), RuntimeError("query boom")]
 
         with pytest.raises(RuntimeError, match="query boom"):
@@ -717,16 +924,55 @@ class TestGuardsAndLazyExports:
             execution_options={"isolation_level": "REPEATABLE READ"}
         )
         executed_sql = [str(call.args[0]) for call in mock_session.execute.call_args_list]
-        assert any("SET TRANSACTION READ ONLY" in sql for sql in executed_sql)
+        assert executed_sql[0] == "SET TRANSACTION READ ONLY"
+        assert "FROM \"analytics\".dim_products" in executed_sql[1]
         mock_session.rollback.assert_called_once()
         mock_session.commit.assert_not_called()
 
-    def test_lazy_package_exports(self):
+        # Pool checkout failure inside Session.connection() must also roll back started_tx
+        timeout_sess = MagicMock(spec=Session)
+        timeout_sess.new = set()
+        timeout_sess.dirty = set()
+        timeout_sess.deleted = set()
+        timeout_sess.in_transaction.return_value = False
+        timeout_bind = MagicMock()
+        timeout_bind.in_transaction.return_value = False
+        timeout_sess.get_bind.return_value = timeout_bind
+        timeout_sess.connection.side_effect = TimeoutError("pool checkout timeout")
+        with pytest.raises(TimeoutError, match="pool checkout timeout"):
+            analyze_pricing(session=timeout_sess)
+        timeout_sess.rollback.assert_called_once()
+
+    def test_default_session_uses_app_session_and_lazy_package_exports(self):
+        app_sess = MagicMock(spec=Session)
+        app_sess.new = set()
+        app_sess.dirty = set()
+        app_sess.deleted = set()
+        app_sess.in_transaction.return_value = False
+        app_bind = MagicMock()
+        app_bind.in_transaction.return_value = False
+        app_sess.get_bind.return_value = app_bind
+        res_empty = MagicMock()
+        res_empty.mappings.return_value.all.return_value = []
+        app_sess.execute.side_effect = [MagicMock(), res_empty, res_empty, res_empty]
+
+        with patch("analytics.pricing.get_app_session") as mock_get_app:
+            mock_get_app.return_value.__enter__.return_value = app_sess
+            report = analyze_pricing()
+        mock_get_app.assert_called_once_with()
+        assert report.total_products_evaluated == 0
+
+        # Both KPI and Pricing exports must be exposed lazily via `analytics`
+        from analytics.kpis import KPIFilter, compute_executive_kpis
+
+        assert analytics.compute_executive_kpis is compute_executive_kpis
+        assert analytics.KPIFilter is KPIFilter
         assert analytics.analyze_pricing is analyze_pricing
         assert analytics.analyze_pricing_from_records is analyze_pricing_from_records
         assert analytics.simulate_price_scenario is simulate_price_scenario
         assert analytics.simulate_price_scenario_from_records is simulate_price_scenario_from_records
         assert analytics.PricingFilter is PricingFilter
+        assert "compute_executive_kpis" in analytics.__all__
         assert "analyze_pricing" in analytics.__all__
         assert "simulate_price_scenario" in analytics.__all__
 
@@ -756,11 +1002,7 @@ def _ensure_analytics(db_session: Session) -> None:
 
 def _fact_items_digest(db_session: Session) -> str:
     rows = db_session.execute(
-        text(
-            "SELECT invoice_item_id, product_id, quantity, unit_sale_price, "
-            "unit_cost_price, line_total, margin_amount, margin_pct, margin_band "
-            "FROM analytics.fact_invoice_items ORDER BY invoice_item_id"
-        )
+        text("SELECT * FROM analytics.fact_invoice_items ORDER BY invoice_item_id")
     ).mappings().all()
     payload = json.dumps([dict(r) for r in rows], default=str, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
