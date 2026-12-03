@@ -563,10 +563,10 @@ def load_analytics_schema(
                 active_session.execute(text(ddl_stmt))
 
             q_tgt = quote_ident(safe_target)
-            reverse_tables = ", ".join(
-                f"{q_tgt}.{quote_ident(t)}" for t in reversed(ANALYTICS_TABLE_ORDER)
-            )
-            active_session.execute(text(f"TRUNCATE {reverse_tables} RESTART IDENTITY CASCADE"))
+            # Use MVCC-safe DELETE in reverse FK order (no SERIAL/IDENTITY cols) so
+            # concurrent REPEATABLE READ snapshots never see truncated empty tables.
+            for tbl in reversed(ANALYTICS_TABLE_ORDER):
+                active_session.execute(text(f"DELETE FROM {q_tgt}.{quote_ident(tbl)}"))
 
             counts: dict[str, int] = {}
             total_loaded = 0
