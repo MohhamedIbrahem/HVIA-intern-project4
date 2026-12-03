@@ -120,7 +120,12 @@ class ExecutiveKPIs(BaseModel):
     refund_rate_pct: Decimal = Decimal("0.00")
 
     def to_metric_dict(self) -> dict[str, Any]:
-        """Return plain JSON-ready dictionary representation for dashboards and tests."""
+        """
+        Return Python-mode dictionary representation (`Decimal` values preserved).
+
+        For JSON-compatible serialization with stringified `Decimal` precision,
+        use `model_dump(mode="json")`.
+        """
         return self.model_dump()
 
 
@@ -223,8 +228,12 @@ def _to_records(data: Sequence[dict[str, Any]] | pd.DataFrame | None) -> list[di
     return [dict(r) for r in data]
 
 
+def _is_missing_scalar(val: Any) -> bool:
+    return val is None or (not isinstance(val, (list, dict, tuple, set)) and bool(pd.isna(val)))
+
+
 def _coerce_date(val: Any) -> date | None:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+    if _is_missing_scalar(val):
         return None
     if isinstance(val, pd.Timestamp):
         return val.date()
@@ -236,7 +245,7 @@ def _coerce_date(val: Any) -> date | None:
 
 
 def _coerce_int(val: Any) -> int | None:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+    if _is_missing_scalar(val):
         return None
     return int(val)
 
@@ -420,14 +429,25 @@ def compute_kpis_from_records(
         inv_by_branch[_coerce_int(r.get("branch_id"))].append(r)
 
     ref_by_branch: dict[int | None, Decimal] = defaultdict(Decimal)
+    ref_by_rep: dict[int | None, Decimal] = defaultdict(Decimal)
+    resolved_ref_rep_keys: set[int | None] = set()
     for ref in matched_refunds:
+        ref_iid = _coerce_int(ref.get("invoice_id"))
+        parent_inv = inv_by_id.get(ref_iid) if ref_iid is not None else None
         bid = _coerce_int(ref.get("branch_id"))
-        if bid is None:
-            parent_inv = inv_by_id.get(_coerce_int(ref.get("invoice_id")) or -1)
-            bid = _coerce_int(parent_inv.get("branch_id")) if parent_inv else None
-        ref_by_branch[bid] += _to_decimal(ref.get("amount"))
+        if bid is None and parent_inv is not None:
+            bid = _coerce_int(parent_inv.get("branch_id"))
+        amt = _to_decimal(ref.get("amount"))
+        ref_by_branch[bid] += amt
+        if parent_inv is not None:
+            sp_key = _coerce_int(parent_inv.get("sales_person_id"))
+            ref_by_rep[sp_key] += amt
+            resolved_ref_rep_keys.add(sp_key)
 
-    branch_keys: list[int | None] = sorted(branch_meta.keys())
+    observed_branch_ids = {k for k in inv_by_branch if k is not None} | {
+        k for k in ref_by_branch if k is not None
+    }
+    branch_keys: list[int | None] = sorted(set(branch_meta.keys()) | observed_branch_ids)
     if None in inv_by_branch or None in ref_by_branch:
         branch_keys.append(None)
 
@@ -445,10 +465,11 @@ def compute_kpis_from_records(
         _, coll_pct_b = _safe_ratio(coll_b, inv_b)
         _, share_pct_b = _safe_ratio(inv_b, invoiced_total)
         meta_b = branch_meta.get(bid) if bid is not None else None
+        b_label = str(meta_b["name"]) if meta_b else ("Unassigned Branch" if bid is None else f"Branch #{bid}")
         branch_breakdown.append(
             BranchKPI(
                 branch_id=bid,
-                branch_name=str(meta_b["name"]) if meta_b else "Unassigned Branch",
+                branch_name=b_label,
                 active=bool(meta_b.get("active", True)) if meta_b else True,
                 order_count=cnt_b,
                 gross_sales=gross_b,
@@ -476,24 +497,24 @@ def compute_kpis_from_records(
         target_by_rep[sp_id] += _to_decimal(tgt.get("target_amount"))
         targets_present = True
 
-    rep_meta: dict[int, dict[str, Any]] = {}
+    all_rep_meta: dict[int, dict[str, Any]] = {}
+    eligible_roster_keys: set[int] = set()
     for sp in rep_rows:
         sp_id = _coerce_int(sp.get("sales_person_id"))
         if sp_id is None:
             continue
+        all_rep_meta[sp_id] = sp
         sp_bid = _coerce_int(sp.get("branch_id"))
-        if branch_set is not None and sp_bid not in branch_set:
-            continue
-        if rep_set is not None and sp_id not in rep_set:
-            continue
-        rep_meta[sp_id] = sp
+        if (branch_set is None or sp_bid in branch_set) and (rep_set is None or sp_id in rep_set):
+            eligible_roster_keys.add(sp_id)
 
     inv_by_rep: dict[int | None, list[dict[str, Any]]] = defaultdict(list)
     for r in matched_invoices:
         inv_by_rep[_coerce_int(r.get("sales_person_id"))].append(r)
 
-    rep_keys: list[int | None] = sorted(rep_meta.keys())
-    if None in inv_by_rep:
+    observed_rep_keys = set(inv_by_rep.keys()) | resolved_ref_rep_keys
+    rep_keys: list[int | None] = sorted(eligible_roster_keys | {k for k in observed_rep_keys if k is not None})
+    if None in observed_rep_keys:
         rep_keys.append(None)
 
     all_branch_names = {
@@ -509,27 +530,23 @@ def compute_kpis_from_records(
         gross_r = _q2(sum((_to_decimal(r.get("subtotal")) for r in rows_r), Decimal(0)))
         inv_r = _q2(sum((_to_decimal(r.get("total")) for r in rows_r), Decimal(0)))
         coll_r = _q2(sum((_to_decimal(r.get("paid_amount")) for r in rows_r), Decimal(0)))
-        # Allocate matched refunds back to rep via invoice_id
-        ref_r = Decimal(0)
-        for ref in matched_refunds:
-            parent_inv = inv_by_id.get(_coerce_int(ref.get("invoice_id")) or -1)
-            if parent_inv is not None and _coerce_int(parent_inv.get("sales_person_id")) == sp_id:
-                ref_r += _to_decimal(ref.get("amount"))
-        ref_r = _q2(ref_r)
+        ref_r = _q2(ref_by_rep.get(sp_id, Decimal(0)))
         net_r = _q2(inv_r - ref_r)
         aov_r = _q2(inv_r / cnt_r) if cnt_r > 0 else Decimal("0.00")
         _, coll_pct_r = _safe_ratio(coll_r, inv_r)
 
-        meta_r = rep_meta.get(sp_id) if sp_id is not None else None
+        meta_r = all_rep_meta.get(sp_id) if sp_id is not None else None
         sp_bid = _coerce_int(meta_r.get("branch_id")) if meta_r else None
         tgt_amt = _q2(target_by_rep[sp_id]) if (sp_id is not None and sp_id in target_by_rep) else None
         _, att_pct = _safe_ratio(net_r, tgt_amt) if (tgt_amt is not None and tgt_amt > 0) else (Decimal(0), None)
+        # Redact raw personal names behind pseudonymous BI identifier (zero-PII policy)
+        rep_label = f"Rep #{sp_id}" if sp_id is not None else "Unassigned Rep"
 
         rep_unsorted.append(
             SalesRepKPI(
                 rank=0,
                 sales_person_id=sp_id,
-                sales_person_name=str(meta_r["name"]) if meta_r else "Unassigned Rep",
+                sales_person_name=rep_label,
                 branch_id=sp_bid,
                 branch_name=all_branch_names.get(sp_bid) if sp_bid is not None else None,
                 active=bool(meta_r.get("active", True)) if meta_r else True,
@@ -605,8 +622,10 @@ def compute_kpis_from_records(
         end_d = flt.date_to or max(active_dates[-1], cal_dates_filtered[-1] if cal_dates_filtered else active_dates[-1])
         if fill_zero_days:
             cur = start_d
-            while cur <= end_d:
+            while True:
                 all_trend_days.append(cur)
+                if cur >= end_d:
+                    break
                 cur += timedelta(days=1)
         else:
             all_trend_days = active_dates
@@ -698,6 +717,7 @@ def compute_executive_kpis(
     include_cancelled: bool = False,
     fill_zero_days: bool = True,
     sales_targets: Sequence[dict[str, Any]] | pd.DataFrame | None = None,
+    require_consistent_snapshot: bool = True,
 ) -> ExecutiveDashboardSummary:
     """
     Query `analytics` tables inside a read-only consistent snapshot and return
@@ -722,23 +742,36 @@ def compute_executive_kpis(
             )
 
         started_tx = False
-        in_tx = getattr(active_session, "in_transaction", None)
-        is_active_tx = bool(callable(in_tx) and in_tx())
-        if not is_active_tx and isinstance(active_session, Session):
-            try:
-                bind = active_session.get_bind()
-                in_conn_tx = getattr(bind, "in_transaction", None)
-                if callable(in_conn_tx) and in_conn_tx():
-                    is_active_tx = True
-            except SQLAlchemyError:
-                pass
-        if not is_active_tx:
-            begin_repeatable_read_sync(active_session)
-            started_tx = True
-            if isinstance(active_session, Session):
-                active_session.execute(text("SET TRANSACTION READ ONLY"))
-
         try:
+            in_tx = getattr(active_session, "in_transaction", None)
+            is_active_tx = bool(callable(in_tx) and in_tx())
+            if not is_active_tx and isinstance(active_session, Session):
+                try:
+                    bind = active_session.get_bind()
+                    in_conn_tx = getattr(bind, "in_transaction", None)
+                    if callable(in_conn_tx) and in_conn_tx():
+                        is_active_tx = True
+                except SQLAlchemyError:
+                    pass
+
+            if not is_active_tx:
+                begin_repeatable_read_sync(active_session)
+                if isinstance(active_session, Session):
+                    started_tx = bool(callable(in_tx) and in_tx())
+                    active_session.execute(text("SET TRANSACTION READ ONLY"))
+            elif session is not None and require_consistent_snapshot:
+                iso_raw = active_session.execute(text("SHOW transaction_isolation")).scalar()
+                ro_raw = active_session.execute(text("SHOW transaction_read_only")).scalar()
+                iso_norm = str(iso_raw or "").strip().lower()
+                ro_norm = str(ro_raw or "").strip().lower()
+                if iso_norm not in {"repeatable read", "serializable"} or ro_norm != "on":
+                    raise ValueError(
+                        "Active caller transaction must use REPEATABLE READ/SERIALIZABLE isolation "
+                        f"and READ ONLY mode for consistent KPI snapshots (got isolation={iso_raw!r}, "
+                        f"read_only={ro_raw!r}). Pass require_consistent_snapshot=False only to query "
+                        "uncommitted caller transaction changes."
+                    )
+
             invoices = (
                 active_session.execute(
                     text(
@@ -760,7 +793,7 @@ def compute_executive_kpis(
             )
             sales_people = (
                 active_session.execute(
-                    text(f"SELECT sales_person_id, branch_id, name, active FROM {q}.dim_sales_people")
+                    text(f"SELECT sales_person_id, branch_id, active FROM {q}.dim_sales_people")
                 )
                 .mappings()
                 .all()

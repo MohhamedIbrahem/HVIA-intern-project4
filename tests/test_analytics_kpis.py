@@ -18,10 +18,12 @@ Integration tests (`-m integration`, savepoint-isolated `db_session`):
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from decimal import Decimal
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 from sqlalchemy import Integer, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
@@ -266,6 +268,258 @@ class TestExecutiveKPIsUnit:
         with pytest.raises(ValueError, match="pending ORM changes"):
             compute_executive_kpis(session=pending)
 
+    def test_to_metric_dict_and_date_max_loop_guard(self):
+        rec = _synthetic_records()
+        res = compute_kpis_from_records(**rec)
+        metric_dict = res.kpis.to_metric_dict()
+        assert isinstance(metric_dict["gross_sales"], Decimal)
+        assert isinstance(metric_dict["net_sales"], Decimal)
+        json_payload = json.dumps(res.kpis.model_dump(mode="json"))
+        assert '"net_sales"' in json_payload
+
+        # Single-day filter with activity at date.max must not overflow cur + timedelta(days=1)
+        res_max = compute_kpis_from_records(
+            invoices=[
+                {
+                    "invoice_id": 1,
+                    "customer_id": 1,
+                    "branch_id": 1,
+                    "sales_person_id": 10,
+                    "status": "DELIVERED",
+                    "is_draft": False,
+                    "is_valid_order": True,
+                    "subtotal": Decimal("100.00"),
+                    "discount_amount": Decimal("0.00"),
+                    "shipping_price": Decimal("0.00"),
+                    "total": Decimal("100.00"),
+                    "paid_amount": Decimal("100.00"),
+                    "remaining_amount": Decimal("0.00"),
+                    "cairo_date": date.max,
+                }
+            ],
+            branches=[],
+            sales_people=[],
+            payments=[],
+            refunds=[],
+            calendar_dates=[],
+            kpi_filter=KPIFilter(date_from=date.max, date_to=date.max),
+            fill_zero_days=True,
+        )
+        assert [p.period_start for p in res_max.daily_trend] == [date.max]
+
+    def test_dataframe_missing_dates_zero_invoice_id_and_missing_branch_dim(self):
+        branches = [{"branch_id": 1, "name": "Cairo Main", "active": True}]
+        sales_people = [{"sales_person_id": 10, "branch_id": 1, "active": True}]
+        inv_df = pd.DataFrame(
+            [
+                {
+                    "invoice_id": 0,
+                    "customer_id": 1,
+                    "branch_id": 1,
+                    "sales_person_id": 10,
+                    "status": "DELIVERED",
+                    "is_draft": False,
+                    "is_valid_order": True,
+                    "subtotal": Decimal("200.00"),
+                    "discount_amount": Decimal("0.00"),
+                    "shipping_price": Decimal("0.00"),
+                    "total": Decimal("200.00"),
+                    "paid_amount": Decimal("200.00"),
+                    "remaining_amount": Decimal("0.00"),
+                    "cairo_date": pd.Timestamp("2026-11-02"),
+                },
+                {
+                    "invoice_id": 101,
+                    "customer_id": 2,
+                    "branch_id": 77,  # Missing from dim_branches
+                    "sales_person_id": 10,
+                    "status": "DELIVERED",
+                    "is_draft": False,
+                    "is_valid_order": True,
+                    "subtotal": Decimal("100.00"),
+                    "discount_amount": Decimal("0.00"),
+                    "shipping_price": Decimal("0.00"),
+                    "total": Decimal("100.00"),
+                    "paid_amount": Decimal("100.00"),
+                    "remaining_amount": Decimal("0.00"),
+                    "cairo_date": pd.Timestamp("2026-11-02"),
+                },
+                {
+                    "invoice_id": 102,
+                    "customer_id": 3,
+                    "branch_id": 1,
+                    "sales_person_id": 10,
+                    "status": "DELIVERED",
+                    "is_draft": False,
+                    "is_valid_order": True,
+                    "subtotal": Decimal("999.00"),
+                    "discount_amount": Decimal("0.00"),
+                    "shipping_price": Decimal("0.00"),
+                    "total": Decimal("999.00"),
+                    "paid_amount": Decimal("999.00"),
+                    "remaining_amount": Decimal("0.00"),
+                    "cairo_date": pd.NaT,
+                },
+            ]
+        )
+        ref_df = pd.DataFrame(
+            [
+                {
+                    "source_pk": 1,
+                    "invoice_id": 0,
+                    "branch_id": 1,
+                    "amount": Decimal("50.00"),
+                    "cairo_date": pd.Timestamp("2026-11-03"),
+                },
+                {
+                    "source_pk": 2,
+                    "invoice_id": 0,
+                    "branch_id": 1,
+                    "amount": Decimal("25.00"),
+                    "cairo_date": pd.NaT,
+                },
+            ]
+        )
+        res = compute_kpis_from_records(
+            invoices=inv_df,
+            branches=branches,
+            sales_people=sales_people,
+            payments=[],
+            refunds=ref_df,
+            calendar_dates=[],
+            kpi_filter=KPIFilter(date_from=date(2026, 11, 2), date_to=date(2026, 11, 4)),
+        )
+        assert res.kpis.order_count == 2
+        assert res.kpis.invoiced_total == Decimal("300.00")
+        assert res.kpis.refunds_amount == Decimal("50.00")
+        assert res.kpis.net_sales == Decimal("250.00")
+
+        by_branch = {b.branch_id: b for b in res.branch_breakdown}
+        assert by_branch[1].refunds_amount == Decimal("50.00")
+        assert by_branch[77].branch_name == "Branch #77"
+        assert sum(b.invoiced_total for b in res.branch_breakdown) == res.kpis.invoiced_total
+        assert res.sales_rep_ranking[0].net_sales == Decimal("250.00")
+
+    def test_cross_branch_rep_refund_only_rep_and_pseudonymous_names(self):
+        rec = _synthetic_records()
+        # Rep 20 (home branch 2) sells on branch 1; Rep 40 only has a matched refund in window
+        rec["sales_people"].append(
+            {"sales_person_id": 40, "branch_id": 1, "name": "Secret Person Name", "active": True}
+        )
+        rec["invoices"].append(
+            {
+                "invoice_id": 105,
+                "customer_id": 5,
+                "branch_id": 1,
+                "sales_person_id": 20,
+                "status": "DELIVERED",
+                "is_draft": False,
+                "is_valid_order": True,
+                "subtotal": Decimal("400.00"),
+                "discount_amount": Decimal("0.00"),
+                "shipping_price": Decimal("0.00"),
+                "total": Decimal("400.00"),
+                "paid_amount": Decimal("400.00"),
+                "remaining_amount": Decimal("0.00"),
+                "cairo_date": date(2026, 11, 4),
+            }
+        )
+        rec["invoices"].append(
+            {
+                "invoice_id": 106,
+                "customer_id": 6,
+                "branch_id": 1,
+                "sales_person_id": 40,
+                "status": "DELIVERED",
+                "is_draft": False,
+                "is_valid_order": True,
+                "subtotal": Decimal("300.00"),
+                "discount_amount": Decimal("0.00"),
+                "shipping_price": Decimal("0.00"),
+                "total": Decimal("300.00"),
+                "paid_amount": Decimal("300.00"),
+                "remaining_amount": Decimal("0.00"),
+                "cairo_date": date(2026, 10, 20),  # Prior to filtered window
+            }
+        )
+        rec["refunds"].append(
+            {
+                "source_pk": 99,
+                "invoice_id": 106,
+                "branch_id": 1,
+                "amount": Decimal("60.00"),
+                "cairo_date": date(2026, 11, 4),  # Refund inside Nov 2..Nov 4 window
+            }
+        )
+
+        res = compute_kpis_from_records(
+            **rec,
+            kpi_filter=KPIFilter(
+                date_from=date(2026, 11, 2),
+                date_to=date(2026, 11, 4),
+                branch_ids=(1,),
+            ),
+        )
+        rep_by_id = {r.sales_person_id: r for r in res.sales_rep_ranking}
+        assert 20 in rep_by_id
+        assert rep_by_id[20].branch_id == 2
+        assert rep_by_id[20].invoiced_total == Decimal("400.00")
+        assert 40 in rep_by_id
+        assert rep_by_id[40].net_sales == Decimal("-60.00")
+        assert sum(r.invoiced_total for r in res.sales_rep_ranking) == res.kpis.invoiced_total
+        assert sum(r.net_sales for r in res.sales_rep_ranking) == res.kpis.net_sales
+
+        names = [r.sales_person_name for r in res.sales_rep_ranking]
+        assert all(
+            not any(pii in n for pii in ("Rep Alpha", "Rep Beta", "Rep Gamma", "Secret Person Name"))
+            for n in names
+        )
+        assert rep_by_id[10].sales_person_name == "Rep #10"
+        assert rep_by_id[20].sales_person_name == "Rep #20"
+        assert rep_by_id[40].sales_person_name == "Rep #40"
+
+    def test_started_tx_rolls_back_only_when_started_by_helper(self):
+        mock_sess = MagicMock(spec=Session)
+        mock_sess.new = ()
+        mock_sess.dirty = ()
+        mock_sess.deleted = ()
+        mock_sess.get_bind.return_value.in_transaction.return_value = False
+        mock_sess.in_transaction.side_effect = [False, True]
+        mock_sess.execute.side_effect = RuntimeError("SET TRANSACTION READ ONLY failed")
+
+        with (
+            patch("analytics.kpis.begin_repeatable_read_sync") as begin_rr,
+            pytest.raises(RuntimeError, match="READ ONLY"),
+        ):
+            compute_executive_kpis(session=mock_sess)
+
+        begin_rr.assert_called_once_with(mock_sess)
+        mock_sess.rollback.assert_called_once_with()
+
+        # Active caller tx already in REPEATABLE READ + READ ONLY must NOT be rolled back
+        active_sess = MagicMock(spec=Session)
+        active_sess.new = ()
+        active_sess.dirty = ()
+        active_sess.deleted = ()
+        active_sess.in_transaction.return_value = True
+
+        def _exec_side_effect(stmt, *args, **kwargs):
+            sql = str(stmt)
+            m = MagicMock()
+            if "SHOW transaction_isolation" in sql:
+                m.scalar.return_value = "repeatable read"
+            elif "SHOW transaction_read_only" in sql:
+                m.scalar.return_value = "on"
+            elif "to_regclass" in sql:
+                m.scalar_one.return_value = None
+            else:
+                m.mappings.return_value.all.return_value = []
+            return m
+
+        active_sess.execute.side_effect = _exec_side_effect
+        compute_executive_kpis(session=active_sess)
+        active_sess.rollback.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # Integration Tests (Savepoint-Isolated PostgreSQL `db_session`)
@@ -291,8 +545,12 @@ class TestExecutiveKPIsIntegration:
     def test_live_kpis_match_direct_sql_and_cancelled_toggle(self, db_session):
         self._ensure_analytics(db_session)
 
+        # 0. Caller active READ COMMITTED / writable tx is rejected unless explicitly opted out
+        with pytest.raises(ValueError, match="REPEATABLE READ"):
+            compute_executive_kpis(session=db_session)
+
         # 1. Default valid-orders KPI summary matches raw SQL on analytics
-        res = compute_executive_kpis(session=db_session)
+        res = compute_executive_kpis(session=db_session, require_consistent_snapshot=False)
         sql_valid = db_session.execute(
             text(
                 "SELECT COUNT(*) AS cnt, "
@@ -328,8 +586,18 @@ class TestExecutiveKPIsIntegration:
         ) == res.kpis.order_count
         assert sum(p.invoiced_total for p in res.weekly_trend) == res.kpis.invoiced_total
 
+        # No PII rep names emitted
+        assert all(
+            r.sales_person_name.startswith("Rep #") or r.sales_person_name == "Unassigned Rep"
+            for r in res.sales_rep_ranking
+        )
+
         # 2. Toggle include_cancelled=True -> includes all 409 invoices
-        res_all = compute_executive_kpis(session=db_session, include_cancelled=True)
+        res_all = compute_executive_kpis(
+            session=db_session,
+            include_cancelled=True,
+            require_consistent_snapshot=False,
+        )
         sql_all = db_session.execute(
             text(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(total), 0) AS total_sum "
@@ -365,6 +633,7 @@ class TestExecutiveKPIsIntegration:
             date_to=bounds["dmax"],
             branch_ids=[int(top_rep_row["branch_id"])],
             sales_person_ids=[int(top_rep_row["sales_person_id"])],
+            require_consistent_snapshot=False,
         )
         sql_filt = db_session.execute(
             text(
@@ -391,8 +660,27 @@ class TestExecutiveKPIsIntegration:
             session=db_session,
             date_from=date(2099, 1, 1),
             date_to=date(2099, 1, 31),
+            require_consistent_snapshot=False,
         )
         assert zero_res.kpis.order_count == 0
         assert zero_res.kpis.invoiced_total == Decimal("0.00")
         assert zero_res.kpis.aov == Decimal("0.00")
         assert zero_res.kpis.collection_rate_pct == Decimal("0.00")
+
+    def test_reuses_repeatable_read_only_caller_transaction_without_rollback(self, db_session):
+        self._ensure_analytics(db_session)
+        engine = db_session.get_bind().engine
+        with engine.connect() as chk_conn:
+            has_committed = chk_conn.execute(
+                text("SELECT to_regclass('analytics.fact_invoices')")
+            ).scalar_one()
+        if has_committed is None:
+            pytest.skip("analytics schema not committed outside savepoint fixture")
+
+        with Session(bind=engine) as rr_session:
+            rr_session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            rr_session.execute(text("SET TRANSACTION READ ONLY"))
+            assert rr_session.in_transaction() is True
+            res = compute_executive_kpis(session=rr_session)
+            assert res.kpis.order_count == 396
+            assert rr_session.in_transaction() is True
