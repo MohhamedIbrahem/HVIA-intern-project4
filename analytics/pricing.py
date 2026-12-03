@@ -1166,8 +1166,8 @@ def simulate_price_scenario_from_records(
 
         base_rev = (base_price * base_qty).quantize(MONEY_SCALE)
         sim_rev = (sim_price * sim_qty).quantize(MONEY_SCALE)
-        base_profit = ((base_price - base_cost) * base_qty).quantize(MONEY_SCALE)
-        sim_profit = ((sim_price - sim_cost) * sim_qty).quantize(MONEY_SCALE)
+        base_profit = base_metrics.margin_amount
+        sim_profit = sim_metrics.margin_amount
 
         if base_metrics.margin_pct is not None and sim_metrics.margin_pct is not None:
             margin_pct_delta = (sim_metrics.margin_pct - base_metrics.margin_pct).quantize(PCT_SCALE)

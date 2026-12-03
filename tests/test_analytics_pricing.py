@@ -816,17 +816,23 @@ class TestWhatIfSimulation:
             (),
             product_ids=[61, 62],
             price_delta_pct=10,
-            cost_delta_pct=0,
+            cost_delta_pct=10,
             elasticity=0.0,
         )
         by_id = {i.product_id: i for i in rep_missing.items}
         assert by_id[61].baseline_unit_margin == Decimal("0.00")
         assert by_id[61].simulated_unit_margin == Decimal("0.00")
+        assert by_id[61].baseline_profit == Decimal("0.00")
+        assert by_id[61].simulated_profit == Decimal("0.00")
+        assert by_id[61].profit_delta == Decimal("0.00")
         assert by_id[61].unit_margin_delta == Decimal("0.00")
         assert by_id[61].simulated_margin_pct is None
 
         assert by_id[62].baseline_unit_margin == Decimal("-60.00")
-        assert by_id[62].simulated_unit_margin == Decimal("-60.00")
+        assert by_id[62].simulated_unit_margin == Decimal("-66.00")
+        assert by_id[62].baseline_profit == Decimal("-60.00")
+        assert by_id[62].simulated_profit == Decimal("-66.00")
+        assert by_id[62].profit_delta == Decimal("-6.00")
         assert by_id[62].simulated_margin_pct is None
 
 
