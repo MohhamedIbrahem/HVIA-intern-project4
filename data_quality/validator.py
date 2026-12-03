@@ -208,15 +208,16 @@ class HistoricalIntegrityCheck(BaseModel):
 
     tables_checked: int
     row_count_parity_ok: bool
-    raw_staging_price_diffs: int
-    raw_analytics_price_diffs: int
-    raw_invoice_sum: Decimal
-    staging_invoice_sum: Decimal
-    analytics_invoice_sum: Decimal
-    raw_line_sum: Decimal
-    staging_line_sum: Decimal
-    analytics_line_sum: Decimal
+    raw_staging_price_diffs: int | None = None
+    raw_analytics_price_diffs: int | None = None
+    raw_invoice_sum: Decimal | None = None
+    staging_invoice_sum: Decimal | None = None
+    analytics_invoice_sum: Decimal | None = None
+    raw_line_sum: Decimal | None = None
+    staging_line_sum: Decimal | None = None
+    analytics_line_sum: Decimal | None = None
     passed: bool
+    error: str | None = None
 
 
 class IssueCodeDelta(BaseModel):
@@ -768,6 +769,7 @@ def check_historical_integrity(
                         f"SELECT COUNT(*) FROM {raw_s}.invoice_items r "
                         f"FULL OUTER JOIN {stg_s}.invoice_items s ON r.id = s.id "
                         "WHERE r.id IS NULL OR s.id IS NULL "
+                        "OR r.invoice_id IS DISTINCT FROM s.invoice_id "
                         "OR r.unit_sale_price IS DISTINCT FROM s.unit_sale_price "
                         "OR r.unit_cost_price IS DISTINCT FROM s.unit_cost_price "
                         "OR r.quantity IS DISTINCT FROM s.quantity "
@@ -797,7 +799,10 @@ def check_historical_integrity(
                     text(
                         f"SELECT COUNT(*) FROM {raw_s}.invoice_items r "
                         f"FULL OUTER JOIN {ana_s}.fact_invoice_items a ON r.id = a.raw_item_id "
+                        f"LEFT JOIN {ana_s}.fact_invoices p ON a.invoice_id = p.invoice_id "
                         "WHERE r.id IS NULL OR a.raw_item_id IS NULL "
+                        "OR (r.invoice_id IS NOT NULL AND p.invoice_id IS NULL) "
+                        "OR r.invoice_id IS DISTINCT FROM p.raw_invoice_id "
                         "OR r.unit_sale_price IS DISTINCT FROM a.unit_sale_price "
                         "OR r.unit_cost_price IS DISTINCT FROM a.unit_cost_price "
                         "OR r.quantity IS DISTINCT FROM a.quantity "
@@ -863,19 +868,20 @@ def check_historical_integrity(
                     text(f"SELECT COALESCE(SUM(line_total), 0) FROM {ana_s}.fact_invoice_items")
                 ).scalar_one()
             )
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
         return HistoricalIntegrityCheck(
             tables_checked=0,
             row_count_parity_ok=False,
-            raw_staging_price_diffs=1,
-            raw_analytics_price_diffs=1,
-            raw_invoice_sum=Decimal(0),
-            staging_invoice_sum=Decimal(0),
-            analytics_invoice_sum=Decimal(0),
-            raw_line_sum=Decimal(0),
-            staging_line_sum=Decimal(0),
-            analytics_line_sum=Decimal(0),
+            raw_staging_price_diffs=None,
+            raw_analytics_price_diffs=None,
+            raw_invoice_sum=None,
+            staging_invoice_sum=None,
+            analytics_invoice_sum=None,
+            raw_line_sum=None,
+            staging_line_sum=None,
+            analytics_line_sum=None,
             passed=False,
+            error=f"Query failed: {type(exc).__name__}",
         )
 
     raw_staging_diffs = raw_stg_item_diffs + raw_stg_inv_diffs
@@ -1140,7 +1146,7 @@ def compare_before_after_diagnosis(
     new_regressions_by_code: Counter[str] = Counter()
 
     for (code, tbl, col, rec), cnt in new_raw_keys.items():
-        if code == "EMPTY_OR_NULL":
+        if code == "EMPTY_OR_NULL" and rec != "":
             avail = resolved_dirty_phone_record_keys[(tbl, col, rec)]
             matched = min(cnt, avail)
             if matched > 0:
@@ -1221,11 +1227,30 @@ def _md_cell(value: str) -> str:
     return value.replace("\r", " ").replace("\n", " ").replace("|", r"\|")
 
 
+def _fmt_diff(val: int | None) -> str:
+    return f"{val:,}" if val is not None else "UNAVAILABLE"
+
+
+def _fmt_money(val: Decimal | None) -> str:
+    return f"{val:,.2f}" if val is not None else "UNAVAILABLE"
+
+
+def _sum_status(a: Decimal | None, b: Decimal | None, c: Decimal | None) -> str:
+    if a is None or b is None or c is None:
+        return "UNAVAILABLE"
+    return "MATCH" if a == b == c else "MISMATCH"
+
+
 def render_validation_markdown(report: ValidationReport) -> str:
     """Render detailed post-repair validation & before/after comparison Markdown report."""
     comp = report.comparison
     hist = report.historical_integrity
     verdict = "PASS" if report.passed else "FAIL"
+    hist_summary = (
+        f"UNAVAILABLE ({hist.error})"
+        if hist.error
+        else f"diffs: raw-staging={_fmt_diff(hist.raw_staging_price_diffs)}, raw-analytics={_fmt_diff(hist.raw_analytics_price_diffs)}"
+    )
 
     lines: list[str] = [
         f"# Post-Repair Data Quality Validation Report (`{report.source_schema}` -> `{report.staging_schema}` -> `{report.analytics_schema}`)",
@@ -1240,7 +1265,7 @@ def render_validation_markdown(report: ValidationReport) -> str:
         f"| Overall Status | **{verdict}** |",
         f"| Pandera Contracts Passed | {sum(1 for r in report.pandera_results if r.passed)}/{len(report.pandera_results)} |",
         f"| SQL Assertions Passed | {sum(1 for c in report.sql_checks if c.passed)}/{len(report.sql_checks)} |",
-        f"| Historical Price Integrity | **{'VERIFIED' if hist.passed else 'FAILED'}** (diffs: raw-staging={hist.raw_staging_price_diffs}, raw-analytics={hist.raw_analytics_price_diffs}) |",
+        f"| Historical Price Integrity | **{'VERIFIED' if hist.passed else 'FAILED'}** ({hist_summary}) |",
         f"| Tier-1 Targeted Scope | {comp.tier1_scoped_before} -> {comp.tier1_scoped_remaining} remaining |",
         f"| Tier-1 Overall (source cols) | {comp.tier1_before:,} -> {comp.tier1_after_raw_columns:,} |",
         f"| Regressions Detected | {comp.regressions_detected} |",
@@ -1250,8 +1275,14 @@ def render_validation_markdown(report: ValidationReport) -> str:
         "",
         "| Metric | `raw` | `staging` | `analytics` | Status |",
         "|---|---:|---:|---:|---|",
-        f"| `invoices.total` SUM | {hist.raw_invoice_sum:,.2f} | {hist.staging_invoice_sum:,.2f} | {hist.analytics_invoice_sum:,.2f} | {'MATCH' if hist.raw_invoice_sum == hist.staging_invoice_sum == hist.analytics_invoice_sum else 'MISMATCH'} |",
-        f"| `invoice_items.line_total` SUM | {hist.raw_line_sum:,.2f} | {hist.staging_line_sum:,.2f} | {hist.analytics_line_sum:,.2f} | {'MATCH' if hist.raw_line_sum == hist.staging_line_sum == hist.analytics_line_sum else 'MISMATCH'} |",
+        (
+            f"| `invoices.total` SUM | {_fmt_money(hist.raw_invoice_sum)} | {_fmt_money(hist.staging_invoice_sum)} | "
+            f"{_fmt_money(hist.analytics_invoice_sum)} | {_sum_status(hist.raw_invoice_sum, hist.staging_invoice_sum, hist.analytics_invoice_sum)} |"
+        ),
+        (
+            f"| `invoice_items.line_total` SUM | {_fmt_money(hist.raw_line_sum)} | {_fmt_money(hist.staging_line_sum)} | "
+            f"{_fmt_money(hist.analytics_line_sum)} | {_sum_status(hist.raw_line_sum, hist.staging_line_sum, hist.analytics_line_sum)} |"
+        ),
         "",
         "## Pandera Contract Validation",
         "",
@@ -1329,9 +1360,11 @@ def render_docs_quality_summary(report: ValidationReport) -> str:
         ),
         (
             f"- **Historical Data Integrity:** `{parity_label}` across {hist.tables_checked} cloned tables; "
-            f"`{hist.raw_staging_price_diffs}` raw-to-staging and `{hist.raw_analytics_price_diffs}` "
-            f"raw-to-analytics item/invoice price differences (`SUM(invoices.total) = {hist.analytics_invoice_sum:,.2f}`, "
-            f"`SUM(invoice_items.line_total) = {hist.analytics_line_sum:,.2f}`)."
+            f"`{_fmt_diff(hist.raw_staging_price_diffs)}` raw-to-staging and `{_fmt_diff(hist.raw_analytics_price_diffs)}` "
+            f"raw-to-analytics item/invoice price differences (`SUM(invoices.total) = {_fmt_money(hist.analytics_invoice_sum)}`, "
+            f"`SUM(invoice_items.line_total) = {_fmt_money(hist.analytics_line_sum)}`)."
+            if not hist.error
+            else f"- **Historical Data Integrity:** `UNAVAILABLE` ({hist.error})."
         ),
         "",
         "## Key Remediation Improvements (`raw` -> `staging`)",
@@ -1410,10 +1443,10 @@ def write_validation_excel(report: ValidationReport, xlsx_path: Path) -> Path:
         ["Tier-1 Target Scope Before", comp.tier1_scoped_before],
         ["Tier-1 Target Scope Remaining", comp.tier1_scoped_remaining],
         ["Regressions Detected", comp.regressions_detected],
-        ["Raw vs Staging Price Diffs", hist.raw_staging_price_diffs],
-        ["Raw vs Analytics Price Diffs", hist.raw_analytics_price_diffs],
-        ["Invoices Total Parity", str(hist.analytics_invoice_sum)],
-        ["Line Total Parity", str(hist.analytics_line_sum)],
+        ["Raw vs Staging Price Diffs", _fmt_diff(hist.raw_staging_price_diffs)],
+        ["Raw vs Analytics Price Diffs", _fmt_diff(hist.raw_analytics_price_diffs)],
+        ["Invoices Total Parity", _fmt_money(hist.analytics_invoice_sum)],
+        ["Line Total Parity", _fmt_money(hist.analytics_line_sum)],
     ]:
         ws_over.append(row)
     _style_header(ws_over, 2)
@@ -1572,9 +1605,19 @@ def validate_post_repair(
         started_tx = False
         in_tx = getattr(active_session, "in_transaction", None)
         is_active_tx = bool(callable(in_tx) and in_tx())
+        if not is_active_tx and isinstance(active_session, Session):
+            try:
+                bind = active_session.get_bind()
+                in_conn_tx = getattr(bind, "in_transaction", None)
+                if callable(in_conn_tx) and in_conn_tx():
+                    is_active_tx = True
+            except SQLAlchemyError:
+                pass
         if not is_active_tx:
             begin_repeatable_read_sync(active_session)
             started_tx = True
+            if isinstance(active_session, Session):
+                active_session.execute(text("SET TRANSACTION READ ONLY"))
         elif session is not None and require_consistent_snapshot:
             iso_raw = active_session.execute(text("SHOW transaction_isolation")).scalar()
             iso_norm = str(iso_raw or "").strip().lower()
@@ -1606,7 +1649,7 @@ def validate_post_repair(
             )
             after_rep = (
                 after_diagnosis
-                if after_diagnosis is not None
+                if after_diagnosis is not None and not require_consistent_snapshot
                 else run_diagnosis(session=active_session, schema=stg)
             )
             if before_rep.schema_name != src or after_rep.schema_name != stg:
@@ -1633,10 +1676,15 @@ def validate_post_repair(
                 if not chk.passed:
                     failure_reasons.append(f"SQL assertion failed: {chk.rule_id} ({chk.detail})")
             if not historical.passed:
-                failure_reasons.append(
-                    f"Historical integrity failed: raw-stg diffs={historical.raw_staging_price_diffs}, "
-                    f"raw-ana diffs={historical.raw_analytics_price_diffs}, parity={historical.row_count_parity_ok}"
+                hist_detail = (
+                    historical.error
+                    if historical.error
+                    else (
+                        f"raw-stg diffs={historical.raw_staging_price_diffs}, "
+                        f"raw-ana diffs={historical.raw_analytics_price_diffs}, parity={historical.row_count_parity_ok}"
+                    )
                 )
+                failure_reasons.append(f"Historical integrity failed: {hist_detail}")
             if comparison.tier1_scoped_remaining > 0:
                 failure_reasons.append(
                     f"Targeted Tier-1 issues still remain: {comparison.tier1_scoped_remaining}"
