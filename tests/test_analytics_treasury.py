@@ -384,6 +384,113 @@ class TestTreasuryCashAndReconciliationUnit:
         assert rep.reconciliation_report[0].invoice_id == 101
         assert rep.reconciliation_report[0].matched_payments_total == Decimal("100.00")
 
+        # Finding 19: explicitly invalid receipt on a valid invoice is excluded in BOTH cash and reconciliation
+        rep_invalid_rec = analyze_treasury_from_records(
+            branches=[{"branch_id": 1, "name": "Cairo"}],
+            invoices=[
+                {
+                    "invoice_id": 200,
+                    "branch_id": 1,
+                    "is_valid_order": True,
+                    "total": Decimal("100.00"),
+                    "paid_amount": Decimal("100.00"),
+                    "remaining_amount": Decimal("0.00"),
+                    "cairo_date": date(2026, 2, 5),
+                }
+            ],
+            payments=[
+                {
+                    "payment_id": 21,
+                    "invoice_id": 200,
+                    "branch_id": 1,
+                    "method": "cash",
+                    "amount": Decimal("100.00"),
+                    "has_proof": True,
+                    "is_valid_order": False,
+                    "cairo_date": date(2026, 2, 5),
+                }
+            ],
+        )
+        assert rep_invalid_rec.accounting_summary.payments_total == Decimal("0.00")
+        assert rep_invalid_rec.reconciliation_report[0].matched_payments_total == Decimal("0.00")
+        assert rep_invalid_rec.reconciliation_report[0].category == "invoice_payment_mismatch"
+
+        # Finding 20: method filter keeps cash view filtered while full refunds detect excess_refund
+        rep_excess_ref = analyze_treasury_from_records(
+            branches=[{"branch_id": 1, "name": "Cairo"}],
+            invoices=[
+                {
+                    "invoice_id": 300,
+                    "branch_id": 1,
+                    "is_valid_order": True,
+                    "total": Decimal("100.00"),
+                    "paid_amount": Decimal("100.00"),
+                    "remaining_amount": Decimal("0.00"),
+                    "cairo_date": date(2026, 2, 6),
+                }
+            ],
+            payments=[
+                {
+                    "payment_id": 31,
+                    "invoice_id": 300,
+                    "method": "cash",
+                    "amount": Decimal("40.00"),
+                    "has_proof": True,
+                    "cairo_date": date(2026, 2, 6),
+                },
+                {
+                    "payment_id": 32,
+                    "invoice_id": 300,
+                    "method": "card",
+                    "amount": Decimal("60.00"),
+                    "has_proof": True,
+                    "cairo_date": date(2026, 2, 6),
+                },
+            ],
+            refunds=[
+                {
+                    "id": 41,
+                    "invoice_id": 300,
+                    "method": "cash",
+                    "amount": Decimal("60.00"),
+                    "cairo_date": date(2026, 2, 6),
+                },
+                {
+                    "id": 42,
+                    "invoice_id": 300,
+                    "method": "card",
+                    "amount": Decimal("60.00"),
+                    "cairo_date": date(2026, 2, 6),
+                },
+            ],
+            treasury_filter=TreasuryFilter(methods=["cash"]),
+        )
+        assert rep_excess_ref.accounting_summary.payments_total == Decimal("40.00")
+        assert rep_excess_ref.accounting_summary.refunds_total == Decimal("60.00")
+        assert rep_excess_ref.accounting_summary.net_cash == Decimal("-20.00")
+        assert rep_excess_ref.reconciliation_report[0].category == "excess_refund"
+        assert rep_excess_ref.reconciliation_report[0].matched_refunds_total == Decimal("120.00")
+        assert rep_excess_ref.reconciliation_report[0].variance_amount == Decimal("20.00")
+
+        # Finding 17: filtered loader skips parent query when no missing parent IDs exist
+        flt_sess = MagicMock(spec=Session)
+        flt_sess.new = set()
+        flt_sess.dirty = set()
+        flt_sess.deleted = set()
+        flt_sess.in_transaction.return_value = False
+        flt_bind = MagicMock()
+        flt_bind.in_transaction.return_value = False
+        flt_sess.get_bind.return_value = flt_bind
+        empty_flt = MagicMock()
+        empty_flt.mappings.return_value.all.return_value = []
+        flt_sess.execute.side_effect = [MagicMock(), empty_flt, empty_flt, empty_flt, empty_flt]
+        with patch("analytics._common.get_app_session") as mock_app:
+            mock_app.return_value.__enter__.return_value = flt_sess
+            flt_out = analyze_treasury(date_from=date(2026, 2, 1), date_to=date(2026, 2, 1))
+        assert flt_out.accounting_summary.net_cash == Decimal("0.00")
+        # 1 SET TRANSACTION + 4 base queries (no extra parent/payment/refund queries when empty)
+        assert flt_sess.execute.call_count == 5
+
 
 @pytest.mark.integration
 class TestTreasuryReconciliationIntegration:

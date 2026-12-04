@@ -401,6 +401,16 @@ def _parse_invoice_meta(raw_inv: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _is_linked_record_valid(
+    explicit_flag: bool | None,
+    parent_inv: Mapping[str, Any] | None,
+) -> bool:
+    """Enforce consistent payment/refund validity across cash flows and reconciliation."""
+    return explicit_flag is not False and (
+        parent_inv is None or bool(parent_inv["is_valid_order"])
+    )
+
+
 def _normalize_payment_record(
     raw_pay: Mapping[str, Any],
     *,
@@ -419,12 +429,8 @@ def _normalize_payment_record(
         bid = inv_branch_lookup.get(inv_id)
     parent_inv = all_invoices_by_id.get(inv_id) if inv_id is not None else None
     is_valid_raw = raw_pay.get("is_valid_order")
-    if not is_missing_scalar(is_valid_raw):
-        pay_valid = bool(is_valid_raw)
-    elif parent_inv is not None:
-        pay_valid = bool(parent_inv["is_valid_order"])
-    else:
-        pay_valid = True
+    explicit_flag = None if is_missing_scalar(is_valid_raw) else bool(is_valid_raw)
+    pay_valid = _is_linked_record_valid(explicit_flag, parent_inv)
     has_proof_val = raw_pay.get("has_proof")
     has_proof = False if is_missing_scalar(has_proof_val) else bool(has_proof_val)
     return {
@@ -455,6 +461,7 @@ def analyze_treasury_from_records(
     supplier_payments: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     parent_invoices: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
     reconciliation_payments: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
+    reconciliation_movements: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
     treasury_filter: TreasuryFilter | None = None,
     analytics_schema: str = "analytics",
 ) -> TreasuryReconciliationReport:
@@ -533,7 +540,6 @@ def analyze_treasury_from_records(
         )
 
     scoped_movements: list[dict[str, Any]] = []
-    scoped_refunds_by_inv: dict[int, list[dict[str, Any]]] = defaultdict(list)
     orphan_refunds: list[dict[str, Any]] = []
 
     for mv in raw_movements:
@@ -552,22 +558,38 @@ def analyze_treasury_from_records(
             continue
 
         inv_id = mv["invoice_id"]
-        if not flt.include_cancelled and mv["source_table"] in {"payments", "refunds"}:
-            parent_inv = all_invoices_by_id.get(inv_id) if inv_id is not None else None
-            is_valid_mv = (
-                parent_inv["is_valid_order"]
-                if parent_inv is not None
-                else (True if mv.get("is_valid_order") is None else bool(mv["is_valid_order"]))
-            )
-            if not is_valid_mv:
-                continue
+        parent_inv = all_invoices_by_id.get(inv_id) if inv_id is not None else None
+        if (
+            not flt.include_cancelled
+            and mv["source_table"] in {"payments", "refunds"}
+            and not _is_linked_record_valid(mv.get("is_valid_order"), parent_inv)
+        ):
+            continue
 
         scoped_movements.append(mv)
-        if mv["source_table"] == "refunds":
-            if inv_id is not None and inv_id in seen_inv_ids:
-                scoped_refunds_by_inv[inv_id].append(mv)
-            elif inv_id is None or inv_id not in all_invoices_by_id:
-                orphan_refunds.append(mv)
+        if mv["source_table"] == "refunds" and (
+            inv_id is None or inv_id not in all_invoices_by_id
+        ):
+            orphan_refunds.append(mv)
+
+    recon_refunds_by_inv: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    recon_mov_source = (
+        _normalize_movements(reconciliation_movements, inv_branch_lookup)
+        if reconciliation_movements is not None
+        else raw_movements
+    )
+    for mv in recon_mov_source:
+        if mv["source_table"] != "refunds":
+            continue
+        inv_id = mv["invoice_id"]
+        if inv_id is None or inv_id not in seen_inv_ids:
+            continue
+        parent_inv = all_invoices_by_id.get(inv_id)
+        if not flt.include_cancelled and not _is_linked_record_valid(
+            mv.get("is_valid_order"), parent_inv
+        ):
+            continue
+        recon_refunds_by_inv[inv_id].append(mv)
 
     # Aggregate Accounting Summary & (branch_id, method) Cash Matrix
     add_total = Decimal("0.00")
@@ -733,7 +755,7 @@ def analyze_treasury_from_records(
     for inv in sorted(scoped_invoices, key=lambda r: r["invoice_id"]):
         iid = inv["invoice_id"]
         inv_pays = payments_by_inv.get(iid, [])
-        inv_refs = scoped_refunds_by_inv.get(iid, [])
+        inv_refs = recon_refunds_by_inv.get(iid, [])
         pay_sum = sum((p["amount"] for p in inv_pays), Decimal("0.00")).quantize(MONEY_SCALE)
         ref_sum = sum((rf["amount"] for rf in inv_refs), Decimal("0.00")).quantize(MONEY_SCALE)
         missing_proofs = sum(1 for p in inv_pays if not p["has_proof"])
@@ -872,14 +894,20 @@ def analyze_treasury(
     )
 
     def _run(active_session: Session) -> TreasuryReconciliationReport:
-        branches, invoices, payments, movements, parent_invoices, recon_payments = (
-            load_treasury_tables(
-                active_session,
-                safe_schema,
-                date_from=flt.date_from,
-                effective_to=flt.date_to,
-                branch_ids=flt.branch_ids,
-            )
+        (
+            branches,
+            invoices,
+            payments,
+            movements,
+            parent_invoices,
+            recon_payments,
+            recon_refunds,
+        ) = load_treasury_tables(
+            active_session,
+            safe_schema,
+            date_from=flt.date_from,
+            effective_to=flt.date_to,
+            branch_ids=flt.branch_ids,
         )
         report = analyze_treasury_from_records(
             branches=branches,
@@ -888,6 +916,7 @@ def analyze_treasury(
             movements=movements,
             parent_invoices=parent_invoices,
             reconciliation_payments=recon_payments,
+            reconciliation_movements=recon_refunds,
             treasury_filter=flt,
             analytics_schema=safe_schema,
         )

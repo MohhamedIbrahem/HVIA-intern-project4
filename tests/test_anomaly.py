@@ -207,19 +207,21 @@ class TestAnomalyDetectionUnit:
         assert 98 in entity_ids
         assert 99 not in entity_ids
 
-        # Finding 5: alert inside expected interval avoids false "outside expected" wording
+        # Finding 18 + 21: alert on display-rounded boundary triggers in-range wording cleanly
         inside_series = [
-            {"date": date(2026, 1, 1) + timedelta(days=i), "net_sales": 100.0 + (i % 2) * 1.0}
-            for i in range(14)
+            {"date": date(2026, 1, 1), "net_sales": 100.0},
+            {"date": date(2026, 1, 2), "net_sales": 100.0},
+            {"date": date(2026, 1, 3), "net_sales": 107.5001},
         ]
-        inside_series[7]["net_sales"] = 104.5
         rep_in = detect_anomalies_from_records(
             daily_series=inside_series,
             anomaly_filter=AnomalyFilter(z_threshold=1.5),
         )
-        for alert in rep_in.alerts:
-            if alert.expected_low <= alert.observed <= alert.expected_high:
-                assert "outside expected" not in alert.explanation
+        assert len(rep_in.alerts) >= 1
+        last_alert = next(a for a in rep_in.alerts if a.alert_date == date(2026, 1, 3))
+        assert last_alert.expected_low <= last_alert.observed <= last_alert.expected_high
+        assert "outside expected" not in last_alert.explanation
+        assert "exceeds detector threshold within" in last_alert.explanation
 
 
 @pytest.mark.integration

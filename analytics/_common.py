@@ -339,6 +339,7 @@ _SQL_LOAD_FACT_TREASURY_BY_BRANCH = text(
 _SQL_LOAD_FACT_INVOICE_PARENTS = text(
     'SELECT invoice_id, branch_id, status, is_draft, is_valid_order '
     'FROM "analytics".fact_invoices '
+    'WHERE invoice_id = ANY(CAST(:inv_ids AS INTEGER[])) '
     'ORDER BY invoice_id'
 )
 _SQL_LOAD_FACT_PAYMENTS_FOR_INVOICES = text(
@@ -348,6 +349,44 @@ _SQL_LOAD_FACT_PAYMENTS_FOR_INVOICES = text(
     'WHERE invoice_id = ANY(CAST(:inv_ids AS INTEGER[])) '
     'ORDER BY payment_id'
 )
+_SQL_LOAD_FACT_REFUNDS_FOR_INVOICES = text(
+    'SELECT movement_key, source_table, source_pk, branch_id, method, direction, '
+    'amount, signed_amount, transaction_type, invoice_id, partner_id, cairo_date '
+    'FROM "analytics".fact_treasury_movements '
+    "WHERE source_table = 'refunds' "
+    'AND invoice_id = ANY(CAST(:inv_ids AS INTEGER[])) '
+    'ORDER BY movement_key'
+)
+
+
+def _load_missing_parent_invoices(
+    session: Session,
+    invoices: Sequence[Mapping[str, Any]],
+    *row_collections: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Fetch minimal parent metadata only for referenced `invoice_id`s missing from `invoices`."""
+    loaded_ids = {
+        iid
+        for inv in invoices
+        if (iid := to_optional_int(inv.get("invoice_id"))) is not None
+    }
+    missing_ids = sorted(
+        {
+            iid
+            for coll in row_collections
+            for row in coll
+            if (iid := to_optional_int(row.get("invoice_id"))) is not None
+            and iid not in loaded_ids
+        }
+    )
+    if not missing_ids:
+        return []
+    return [
+        dict(r)
+        for r in session.execute(_SQL_LOAD_FACT_INVOICE_PARENTS, {"inv_ids": missing_ids})
+        .mappings()
+        .all()
+    ]
 
 
 def load_treasury_tables(
@@ -364,17 +403,18 @@ def load_treasury_tables(
     list[dict[str, Any]],
     list[dict[str, Any]],
     list[dict[str, Any]],
+    list[dict[str, Any]],
 ]:
     """
     Load strictly non-PII `dim_branches`, `fact_invoices`, `fact_payments`, and
-    `fact_treasury_movements`, plus unfiltered parent-invoice metadata and full invoice
-    payment receipts when date or branch filters are active.
+    `fact_treasury_movements`, plus referenced cross-window parent invoices and full
+    payment/refund rows for scoped invoices when date or branch filters are active.
     """
     safe = validate_analytics_schema(analytics_schema)
     _ = quote_ident(safe)
     branches = [dict(r) for r in session.execute(_SQL_LOAD_DIM_BRANCHES).mappings().all()]
     if branch_ids is not None and len(branch_ids) == 0:
-        return branches, [], [], [], [], []
+        return branches, [], [], [], [], [], []
 
     params: dict[str, Any] = {"date_from": date_from, "effective_to": effective_to}
     if branch_ids is not None:
@@ -391,14 +431,17 @@ def load_treasury_tables(
     payments = [dict(r) for r in session.execute(pay_stmt, params).mappings().all()]
     movements = [dict(r) for r in session.execute(trs_stmt, params).mappings().all()]
     if date_from is not None or effective_to is not None or branch_ids is not None:
-        parent_invoices = [
-            dict(r) for r in session.execute(_SQL_LOAD_FACT_INVOICE_PARENTS).mappings().all()
-        ]
+        parent_invoices = _load_missing_parent_invoices(
+            session,
+            invoices,
+            payments,
+            [m for m in movements if m.get("source_table") in {"payments", "refunds"}],
+        )
         inv_ids = [
             int(inv["invoice_id"]) for inv in invoices if inv.get("invoice_id") is not None
         ]
-        recon_payments = (
-            [
+        if inv_ids:
+            recon_payments = [
                 dict(r)
                 for r in session.execute(
                     _SQL_LOAD_FACT_PAYMENTS_FOR_INVOICES,
@@ -407,13 +450,31 @@ def load_treasury_tables(
                 .mappings()
                 .all()
             ]
-            if inv_ids
-            else []
-        )
+            recon_refunds = [
+                dict(r)
+                for r in session.execute(
+                    _SQL_LOAD_FACT_REFUNDS_FOR_INVOICES,
+                    {"inv_ids": inv_ids},
+                )
+                .mappings()
+                .all()
+            ]
+        else:
+            recon_payments = []
+            recon_refunds = []
     else:
         parent_invoices = invoices
         recon_payments = payments
-    return branches, invoices, payments, movements, parent_invoices, recon_payments
+        recon_refunds = [m for m in movements if m.get("source_table") == "refunds"]
+    return (
+        branches,
+        invoices,
+        payments,
+        movements,
+        parent_invoices,
+        recon_payments,
+        recon_refunds,
+    )
 
 
 def load_time_series_tables(
@@ -431,7 +492,7 @@ def load_time_series_tables(
 ]:
     """
     Load non-PII `dim_dates`, `fact_invoices`, and `fact_treasury_movements` for
-    forecasting/anomaly, plus unfiltered parent-invoice metadata when filtered.
+    forecasting/anomaly, plus referenced cross-window parent invoices when filtered.
     """
     safe = validate_analytics_schema(analytics_schema)
     _ = quote_ident(safe)
@@ -451,9 +512,11 @@ def load_time_series_tables(
     invoices = [dict(r) for r in session.execute(inv_stmt, params).mappings().all()]
     movements = [dict(r) for r in session.execute(trs_stmt, params).mappings().all()]
     if date_from is not None or effective_to is not None or branch_ids is not None:
-        parent_invoices = [
-            dict(r) for r in session.execute(_SQL_LOAD_FACT_INVOICE_PARENTS).mappings().all()
-        ]
+        parent_invoices = _load_missing_parent_invoices(
+            session,
+            invoices,
+            [m for m in movements if m.get("source_table") in (None, "", "refunds")],
+        )
     else:
         parent_invoices = invoices
     return cal_dates, invoices, movements, parent_invoices

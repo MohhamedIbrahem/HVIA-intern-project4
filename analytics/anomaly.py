@@ -403,21 +403,24 @@ def detect_anomalies_from_records(
         agreement = len(triggered)
         z_val = round(z_scores[i], 3)
         severity = _classify_severity(agreement, z_val)
-        is_outside = obs < disp_low or obs > exp_high
+        disp_obs = round(obs, 2) + 0.0
+        disp_low_2d = round(disp_low, 2) + 0.0
+        disp_high_2d = round(exp_high, 2) + 0.0
+        is_outside_display = disp_obs < disp_low_2d or disp_obs > disp_high_2d
         bound_phrase = (
-            f"outside expected [{disp_low:.2f}, {exp_high:.2f}]"
-            if is_outside
-            else f"exceeds detector threshold within [{disp_low:.2f}, {exp_high:.2f}]"
+            f"outside expected [{disp_low_2d:.2f}, {disp_high_2d:.2f}]"
+            if is_outside_display
+            else f"exceeds detector threshold within [{disp_low_2d:.2f}, {disp_high_2d:.2f}]"
         )
 
         alerts.append(
             AnomalyAlert(
                 alert_date=dates[i],
                 metric=flt.metric,
-                observed=round(obs, 2),
-                expected_low=round(disp_low, 2),
-                expected_high=round(exp_high, 2),
-                expected_range=f"[{disp_low:.2f}, {exp_high:.2f}]",
+                observed=disp_obs,
+                expected_low=disp_low_2d,
+                expected_high=disp_high_2d,
+                expected_range=f"[{disp_low_2d:.2f}, {disp_high_2d:.2f}]",
                 direction=direction,
                 severity=severity,
                 detector_agreement=agreement,
@@ -425,7 +428,7 @@ def detect_anomalies_from_records(
                 z_score=z_val,
                 explanation=(
                     f"{direction.capitalize()} on {dates[i].isoformat()} for {flt.metric}: "
-                    f"observed={obs:.2f} {bound_phrase} "
+                    f"observed={disp_obs:.2f} {bound_phrase} "
                     f"(z={z_val:.2f}; agreed by {', '.join(triggered)})."
                 ),
             )
