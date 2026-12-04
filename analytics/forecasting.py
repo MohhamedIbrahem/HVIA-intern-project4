@@ -163,15 +163,31 @@ class ForecastReport(BaseModel):
 # ---------------------------------------------------------------------------
 # Pure Deterministic Calendar & Metric Helpers
 # ---------------------------------------------------------------------------
+def _extract_invoice_parent_meta(raw_inv: Mapping[str, Any]) -> tuple[int | None, bool, int | None]:
+    inv_id = to_optional_int(raw_inv.get("invoice_id"))
+    if inv_id is None:
+        inv_id = to_optional_int(raw_inv.get("id"))
+    is_valid_raw = raw_inv.get("is_valid_order")
+    if not is_missing_scalar(is_valid_raw):
+        is_valid = bool(is_valid_raw)
+    else:
+        st = None if is_missing_scalar(raw_inv.get("status")) else raw_inv.get("status")
+        dr = False if is_missing_scalar(raw_inv.get("is_draft")) else raw_inv.get("is_draft")
+        is_valid = compute_is_valid_order(st, dr)
+    bid = to_optional_int(raw_inv.get("branch_id"))
+    return inv_id, is_valid, bid
+
+
 def build_continuous_daily_series(
     *,
     invoices: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     movements: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     calendar_dates: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     daily_series: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
+    parent_invoices: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
-    branch_ids: tuple[int, ...] | None = None,
+    branch_ids: Sequence[int] | None = None,
     metric: ForecastMetric = "net_sales",
     include_cancelled: bool = False,
 ) -> list[tuple[date, float]]:
@@ -182,7 +198,11 @@ def build_continuous_daily_series(
         raw_pts = records_from_input(daily_series)
         by_date: dict[date, float] = defaultdict(float)
         for row in raw_pts:
-            d = to_optional_date(row.get("date") or row.get("cairo_date") or row.get("point_date"))
+            d: date | None = None
+            for dk in ("date", "cairo_date", "point_date"):
+                d = to_optional_date(row.get(dk))
+                if d is not None:
+                    break
             if d is None:
                 continue
             if date_from is not None and d < date_from:
@@ -190,8 +210,10 @@ def build_continuous_daily_series(
             if date_to is not None and d > date_to:
                 continue
             val = row.get(metric)
-            if val is None:
-                val = row.get("value") if row.get("value") is not None else row.get("observed")
+            if is_missing_scalar(val):
+                val = row.get("value")
+            if is_missing_scalar(val):
+                val = row.get("observed")
             if is_missing_scalar(val):
                 continue
             fval = float(val)
@@ -207,21 +229,17 @@ def build_continuous_daily_series(
 
     branch_set = set(branch_ids) if branch_ids is not None else None
     all_inv_meta: dict[int, tuple[bool, int | None]] = {}
+    if parent_invoices is not None:
+        for raw_parent in records_from_input(parent_invoices):
+            inv_id, is_valid, bid = _extract_invoice_parent_meta(raw_parent)
+            if inv_id is not None:
+                all_inv_meta[inv_id] = (is_valid, bid)
+
     daily_vals: dict[date, float] = defaultdict(float)
     seen_inv_ids: set[int] = set()
 
     for raw_inv in records_from_input(invoices):
-        inv_id = to_optional_int(raw_inv.get("invoice_id"))
-        if inv_id is None:
-            inv_id = to_optional_int(raw_inv.get("id"))
-        is_valid_raw = raw_inv.get("is_valid_order")
-        if not is_missing_scalar(is_valid_raw):
-            is_valid = bool(is_valid_raw)
-        else:
-            st = None if is_missing_scalar(raw_inv.get("status")) else raw_inv.get("status")
-            dr = False if is_missing_scalar(raw_inv.get("is_draft")) else raw_inv.get("is_draft")
-            is_valid = compute_is_valid_order(st, dr)
-        bid = to_optional_int(raw_inv.get("branch_id"))
+        inv_id, is_valid, bid = _extract_invoice_parent_meta(raw_inv)
         if inv_id is not None:
             all_inv_meta[inv_id] = (is_valid, bid)
             if inv_id in seen_inv_ids:
@@ -281,7 +299,11 @@ def build_continuous_daily_series(
         return []
     candidates = list(daily_vals.keys()) or cal_days
     start_d = date_from or min(candidates)
-    end_d = date_to or max(candidates)
+    end_d = date_to or (
+        max(max(daily_vals), max(cal_days))
+        if (daily_vals and cal_days)
+        else max(candidates)
+    )
     return _fill_calendar_window(start_d, end_d, daily_vals)
 
 
@@ -470,18 +492,20 @@ def _run_walk_forward(
     if min_train >= n:
         min_train = max(14, n - eval_step)
 
-    split_indices = list(range(min_train, n, eval_step))[:5]
+    split_indices = [i for i in range(min_train, n, eval_step) if i >= 14][:5]
     if not split_indices:
-        split_indices = [n - 1]
+        return "seasonal_naive", [], []
 
     all_folds: list[WalkForwardFold] = []
     summaries: list[ModelBacktestSummary] = []
 
     for model_name, fitter in _MODEL_FITTERS.items():
-        fold_maes: list[float] = []
-        fold_sq_errs: list[float] = []
-        fold_smapes: list[float] = []
-        fold_covs: list[float] = []
+        candidate_folds: list[WalkForwardFold] = []
+        pooled_true: list[float] = []
+        pooled_pred: list[float] = []
+        pooled_low: list[float] = []
+        pooled_high: list[float] = []
+        candidate_failed = False
 
         for fold_idx, split_at in enumerate(split_indices, 1):
             train_vals = values[:split_at]
@@ -500,12 +524,23 @@ def _run_walk_forward(
                     len(test_vals),
                     clamp_non_negative=clamp_non_negative,
                 )
-            except (ValueError, RuntimeError, ArithmeticError, KeyError, IndexError, np.linalg.LinAlgError):
-                yhat, lower, upper = _predict_seasonal_naive(
-                    train_vals,
-                    len(test_vals),
-                    clamp_non_negative=clamp_non_negative,
+            except (
+                ValueError,
+                RuntimeError,
+                ArithmeticError,
+                KeyError,
+                IndexError,
+                np.linalg.LinAlgError,
+            ) as exc:
+                logger.warning(
+                    "Candidate %s failed walk-forward fold %d (train_size=%d): %s",
+                    model_name,
+                    fold_idx,
+                    len(train_vals),
+                    exc,
                 )
+                candidate_failed = True
+                break
 
             errs = test_vals - yhat
             mae = float(np.mean(np.abs(errs)))
@@ -513,12 +548,12 @@ def _run_walk_forward(
             smape = _safe_smape(test_vals, yhat)
             cov = float(np.mean((test_vals >= lower) & (test_vals <= upper)))
 
-            fold_maes.append(mae)
-            fold_sq_errs.extend((errs**2).tolist())
-            fold_smapes.append(smape)
-            fold_covs.append(cov)
+            pooled_true.extend(test_vals.tolist())
+            pooled_pred.extend(np.asarray(yhat, dtype=np.float64).tolist())
+            pooled_low.extend(np.asarray(lower, dtype=np.float64).tolist())
+            pooled_high.extend(np.asarray(upper, dtype=np.float64).tolist())
 
-            all_folds.append(
+            candidate_folds.append(
                 WalkForwardFold(
                     model_name=model_name,
                     fold_index=fold_idx,
@@ -535,15 +570,25 @@ def _run_walk_forward(
                 )
             )
 
-        if fold_maes:
+        if not candidate_failed and candidate_folds:
+            all_folds.extend(candidate_folds)
+            y_true_arr = np.asarray(pooled_true, dtype=np.float64)
+            y_pred_arr = np.asarray(pooled_pred, dtype=np.float64)
+            low_arr = np.asarray(pooled_low, dtype=np.float64)
+            high_arr = np.asarray(pooled_high, dtype=np.float64)
+            abs_errs = np.abs(y_true_arr - y_pred_arr)
+            sq_errs = (y_true_arr - y_pred_arr) ** 2
             summaries.append(
                 ModelBacktestSummary(
                     model_name=model_name,
-                    folds_evaluated=len(fold_maes),
-                    mae=round(float(np.mean(fold_maes)), 4),
-                    rmse=round(float(np.sqrt(np.mean(fold_sq_errs))), 4),
-                    smape=round(float(np.mean(fold_smapes)), 4),
-                    pi_coverage_95=round(float(np.mean(fold_covs)), 4),
+                    folds_evaluated=len(candidate_folds),
+                    mae=round(float(np.mean(abs_errs)), 4),
+                    rmse=round(float(np.sqrt(np.mean(sq_errs))), 4),
+                    smape=round(_safe_smape(y_true_arr, y_pred_arr), 4),
+                    pi_coverage_95=round(
+                        float(np.mean((y_true_arr >= low_arr) & (y_true_arr <= high_arr))),
+                        4,
+                    ),
                 )
             )
 
@@ -561,6 +606,7 @@ def forecast_from_records(
     movements: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     calendar_dates: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     daily_series: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
+    parent_invoices: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
     forecast_filter: ForecastFilter | None = None,
     analytics_schema: str = "analytics",
 ) -> ForecastReport:
@@ -573,6 +619,7 @@ def forecast_from_records(
         movements=movements,
         calendar_dates=calendar_dates,
         daily_series=daily_series,
+        parent_invoices=parent_invoices,
         date_from=flt.date_from,
         date_to=flt.date_to,
         branch_ids=flt.branch_ids,
@@ -586,7 +633,10 @@ def forecast_from_records(
             history_days=0,
             fallback_used=True,
             trust_level="low",
-            trust_disclaimer="No historical observations in selected window; forecast unavailable.",
+            trust_disclaimer=(
+                "Low trust: 0 days of history (< 90 days recommended baseline; "
+                "< 14 days minimum); forecast unavailable."
+            ),
         )
 
     dates = [p[0] for p in points]
@@ -600,8 +650,9 @@ def forecast_from_records(
         fallback_used = True
         trust_level: TrustLevel = "low"
         disclaimer = (
-            f"Low trust: only {n_days} days of history (< 14 days minimum for seasonal decomposition "
-            "or walk-forward ETS/ARIMA). Using Seasonal-Naive baseline fallback."
+            f"Low trust: only {n_days} days of history (< 14 days minimum; "
+            "< 90 days recommended baseline for seasonal decomposition or walk-forward ETS/ARIMA). "
+            "Using Seasonal-Naive baseline fallback."
         )
         backtest_summary: list[ModelBacktestSummary] = []
         folds: list[WalkForwardFold] = []
@@ -612,13 +663,15 @@ def forecast_from_records(
             flt.horizon_days,
             clamp_non_negative=flt.clamp_non_negative,
         )
-        fallback_used = False
+        fallback_used = not backtest_summary
         if n_days < 90:
             trust_level = "medium"
             disclaimer = (
-                f"Limited history ({n_days} days < 90-day recommended baseline): seasonality and "
+                f"Limited history ({n_days} days < 90 days recommended baseline): seasonality and "
                 "long-horizon prediction intervals may understate regime shifts."
             )
+            if fallback_used:
+                disclaimer += " Walk-forward CV skipped without a >= 14-day training fold."
         else:
             trust_level = "high"
             disclaimer = (
@@ -699,7 +752,7 @@ def generate_forecast(
     )
 
     def _run(active_session: Session) -> ForecastReport:
-        cal_dates, invoices, movements = load_time_series_tables(
+        cal_dates, invoices, movements, parent_invoices = load_time_series_tables(
             active_session,
             safe_schema,
             date_from=flt.date_from,
@@ -710,6 +763,7 @@ def generate_forecast(
             invoices=invoices,
             movements=movements,
             calendar_dates=cal_dates,
+            parent_invoices=parent_invoices,
             forecast_filter=flt,
             analytics_schema=safe_schema,
         )

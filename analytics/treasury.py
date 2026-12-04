@@ -269,6 +269,8 @@ def _synthesize_movements_from_separate_tables(
         direction = classify_treasury_direction(src, tx_type)
         amt = to_clean_decimal(raw.get("amount")).quantize(MONEY_SCALE)
         signed = amt if direction == "IN" else -amt
+        is_valid_raw = raw.get("is_valid_order")
+        is_valid_mv = None if is_missing_scalar(is_valid_raw) else bool(is_valid_raw)
         combined.append(
             {
                 "movement_key": f"{src}:{pk}",
@@ -282,6 +284,7 @@ def _synthesize_movements_from_separate_tables(
                 "transaction_type": tx_type,
                 "invoice_id": inv_id,
                 "cairo_date": cdate,
+                "is_valid_order": is_valid_mv,
             }
         )
 
@@ -351,6 +354,8 @@ def _normalize_movements(
         bid = to_optional_int(raw.get("branch_id"))
         if bid is None and inv_id is not None:
             bid = invoice_branch_lookup.get(inv_id)
+        is_valid_raw = raw.get("is_valid_order")
+        is_valid_mv = None if is_missing_scalar(is_valid_raw) else bool(is_valid_raw)
         normalized.append(
             {
                 "movement_key": str(raw.get("movement_key") or f"{src}:{raw.get('source_pk')}"),
@@ -364,9 +369,74 @@ def _normalize_movements(
                 "transaction_type": tx_type,
                 "invoice_id": inv_id,
                 "cairo_date": to_optional_date(raw.get("cairo_date")),
+                "is_valid_order": is_valid_mv,
             }
         )
     return normalized
+
+
+def _parse_invoice_meta(raw_inv: Mapping[str, Any]) -> dict[str, Any] | None:
+    inv_id = to_optional_int(raw_inv.get("invoice_id"))
+    if inv_id is None:
+        inv_id = to_optional_int(raw_inv.get("id"))
+    if inv_id is None:
+        return None
+    is_valid_raw = raw_inv.get("is_valid_order")
+    if not is_missing_scalar(is_valid_raw):
+        is_valid = bool(is_valid_raw)
+    else:
+        st_val = None if is_missing_scalar(raw_inv.get("status")) else raw_inv.get("status")
+        dr_val = False if is_missing_scalar(raw_inv.get("is_draft")) else raw_inv.get("is_draft")
+        is_valid = compute_is_valid_order(st_val, dr_val)
+    return {
+        "invoice_id": inv_id,
+        "branch_id": to_optional_int(raw_inv.get("branch_id")),
+        "is_valid_order": is_valid,
+        "cairo_date": to_optional_date(raw_inv.get("cairo_date")),
+        "total": to_clean_decimal(raw_inv.get("total")).quantize(MONEY_SCALE),
+        "paid_amount": to_clean_decimal(raw_inv.get("paid_amount")).quantize(MONEY_SCALE),
+        "remaining_amount": to_clean_decimal(raw_inv.get("remaining_amount")).quantize(
+            MONEY_SCALE
+        ),
+    }
+
+
+def _normalize_payment_record(
+    raw_pay: Mapping[str, Any],
+    *,
+    all_invoices_by_id: Mapping[int, Mapping[str, Any]],
+    inv_branch_lookup: Mapping[int, int | None],
+) -> dict[str, Any]:
+    pay_id = to_optional_int(raw_pay.get("payment_id"))
+    if pay_id is None:
+        pay_id = to_optional_int(raw_pay.get("id"))
+    cdate = to_optional_date(raw_pay.get("cairo_date"))
+    if cdate is None:
+        cdate = to_optional_date(raw_pay.get("paid_at"))
+    inv_id = to_optional_int(raw_pay.get("invoice_id"))
+    bid = to_optional_int(raw_pay.get("branch_id"))
+    if bid is None and inv_id is not None:
+        bid = inv_branch_lookup.get(inv_id)
+    parent_inv = all_invoices_by_id.get(inv_id) if inv_id is not None else None
+    is_valid_raw = raw_pay.get("is_valid_order")
+    if not is_missing_scalar(is_valid_raw):
+        pay_valid = bool(is_valid_raw)
+    elif parent_inv is not None:
+        pay_valid = bool(parent_inv["is_valid_order"])
+    else:
+        pay_valid = True
+    has_proof_val = raw_pay.get("has_proof")
+    has_proof = False if is_missing_scalar(has_proof_val) else bool(has_proof_val)
+    return {
+        "payment_id": pay_id,
+        "invoice_id": inv_id,
+        "branch_id": bid,
+        "cairo_date": cdate,
+        "method": _clean_method(raw_pay.get("method")),
+        "amount": to_clean_decimal(raw_pay.get("amount")).quantize(MONEY_SCALE),
+        "has_proof": has_proof,
+        "is_valid_order": pay_valid,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +453,8 @@ def analyze_treasury_from_records(
     expenses: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     partner_transactions: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     supplier_payments: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
+    parent_invoices: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
+    reconciliation_payments: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
     treasury_filter: TreasuryFilter | None = None,
     analytics_schema: str = "analytics",
 ) -> TreasuryReconciliationReport:
@@ -411,35 +483,23 @@ def analyze_treasury_from_records(
     method_filter = {m.lower() for m in flt.methods} if flt.methods is not None else None
 
     all_invoices_by_id: dict[int, dict[str, Any]] = {}
+    if parent_invoices is not None:
+        for raw_parent in records_from_input(parent_invoices):
+            norm_parent = _parse_invoice_meta(raw_parent)
+            if norm_parent is not None:
+                all_invoices_by_id[norm_parent["invoice_id"]] = norm_parent
+
     scoped_invoices: list[dict[str, Any]] = []
     seen_inv_ids: set[int] = set()
 
     for raw_inv in records_from_input(invoices):
-        inv_id = to_optional_int(raw_inv.get("invoice_id"))
-        if inv_id is None:
-            inv_id = to_optional_int(raw_inv.get("id"))
-        if inv_id is None:
+        norm_inv = _parse_invoice_meta(raw_inv)
+        if norm_inv is None:
             continue
-        is_valid_raw = raw_inv.get("is_valid_order")
-        if not is_missing_scalar(is_valid_raw):
-            is_valid = bool(is_valid_raw)
-        else:
-            st_val = None if is_missing_scalar(raw_inv.get("status")) else raw_inv.get("status")
-            dr_val = False if is_missing_scalar(raw_inv.get("is_draft")) else raw_inv.get("is_draft")
-            is_valid = compute_is_valid_order(st_val, dr_val)
-        cdate = to_optional_date(raw_inv.get("cairo_date"))
-        bid = to_optional_int(raw_inv.get("branch_id"))
-        norm_inv = {
-            "invoice_id": inv_id,
-            "branch_id": bid,
-            "is_valid_order": is_valid,
-            "cairo_date": cdate,
-            "total": to_clean_decimal(raw_inv.get("total")).quantize(MONEY_SCALE),
-            "paid_amount": to_clean_decimal(raw_inv.get("paid_amount")).quantize(MONEY_SCALE),
-            "remaining_amount": to_clean_decimal(raw_inv.get("remaining_amount")).quantize(
-                MONEY_SCALE
-            ),
-        }
+        inv_id = norm_inv["invoice_id"]
+        is_valid = norm_inv["is_valid_order"]
+        cdate = norm_inv["cairo_date"]
+        bid = norm_inv["branch_id"]
         all_invoices_by_id[inv_id] = norm_inv
 
         if inv_id in seen_inv_ids:
@@ -494,7 +554,12 @@ def analyze_treasury_from_records(
         inv_id = mv["invoice_id"]
         if not flt.include_cancelled and mv["source_table"] in {"payments", "refunds"}:
             parent_inv = all_invoices_by_id.get(inv_id) if inv_id is not None else None
-            if parent_inv is not None and not parent_inv["is_valid_order"]:
+            is_valid_mv = (
+                parent_inv["is_valid_order"]
+                if parent_inv is not None
+                else (True if mv.get("is_valid_order") is None else bool(mv["is_valid_order"]))
+            )
+            if not is_valid_mv:
                 continue
 
         scoped_movements.append(mv)
@@ -610,22 +675,43 @@ def analyze_treasury_from_records(
         )
 
     # Reconcile Invoices vs Payments vs Proofs vs Refunds
+    # Keep full receipts (across methods/dates) per scoped invoice so method/date filters do not
+    # fabricate false `invoice_payment_mismatch` / `excess_refund` rows against stored `paid_amount`.
     payments_by_inv: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    seen_recon_pay_ids: set[int] = set()
+    recon_pay_source = reconciliation_payments if reconciliation_payments is not None else payments
+    for raw_pay in records_from_input(recon_pay_source):
+        norm_pay = _normalize_payment_record(
+            raw_pay,
+            all_invoices_by_id=all_invoices_by_id,
+            inv_branch_lookup=inv_branch_lookup,
+        )
+        pay_id = norm_pay["payment_id"]
+        inv_id = norm_pay["invoice_id"]
+        if pay_id is not None and pay_id in seen_recon_pay_ids:
+            continue
+        if not flt.include_cancelled and not norm_pay["is_valid_order"]:
+            continue
+        if pay_id is not None:
+            seen_recon_pay_ids.add(pay_id)
+        if inv_id is not None and inv_id in seen_inv_ids:
+            payments_by_inv[inv_id].append(norm_pay)
+
     orphan_payments: list[dict[str, Any]] = []
     seen_pay_ids: set[int] = set()
-
     for raw_pay in records_from_input(payments):
-        pay_id = to_optional_int(raw_pay.get("payment_id"))
-        if pay_id is None:
-            pay_id = to_optional_int(raw_pay.get("id"))
+        norm_pay = _normalize_payment_record(
+            raw_pay,
+            all_invoices_by_id=all_invoices_by_id,
+            inv_branch_lookup=inv_branch_lookup,
+        )
+        pay_id = norm_pay["payment_id"]
+        cdate = norm_pay["cairo_date"]
+        inv_id = norm_pay["invoice_id"]
+        bid = norm_pay["branch_id"]
+        meth = norm_pay["method"]
         if pay_id is not None and pay_id in seen_pay_ids:
             continue
-        cdate = to_optional_date(raw_pay.get("cairo_date") or raw_pay.get("paid_at"))
-        inv_id = to_optional_int(raw_pay.get("invoice_id"))
-        bid = to_optional_int(raw_pay.get("branch_id"))
-        if bid is None and inv_id is not None:
-            bid = inv_branch_lookup.get(inv_id)
-        meth = _clean_method(raw_pay.get("method"))
         if (flt.date_from is not None or flt.date_to is not None) and (
             cdate is None
             or (flt.date_from is not None and cdate < flt.date_from)
@@ -636,34 +722,11 @@ def analyze_treasury_from_records(
             continue
         if method_filter is not None and meth.lower() not in method_filter:
             continue
-
-        parent_inv = all_invoices_by_id.get(inv_id) if inv_id is not None else None
-        is_valid_raw = raw_pay.get("is_valid_order")
-        if not is_missing_scalar(is_valid_raw):
-            pay_valid = bool(is_valid_raw)
-        elif parent_inv is not None:
-            pay_valid = parent_inv["is_valid_order"]
-        else:
-            pay_valid = True
-        if not flt.include_cancelled and not pay_valid:
+        if not flt.include_cancelled and not norm_pay["is_valid_order"]:
             continue
-
         if pay_id is not None:
             seen_pay_ids.add(pay_id)
-        has_proof_val = raw_pay.get("has_proof")
-        has_proof = False if is_missing_scalar(has_proof_val) else bool(has_proof_val)
-        norm_pay = {
-            "payment_id": pay_id,
-            "invoice_id": inv_id,
-            "branch_id": bid,
-            "cairo_date": cdate,
-            "method": meth,
-            "amount": to_clean_decimal(raw_pay.get("amount")).quantize(MONEY_SCALE),
-            "has_proof": has_proof,
-        }
-        if inv_id is not None and inv_id in seen_inv_ids:
-            payments_by_inv[inv_id].append(norm_pay)
-        elif inv_id is None or inv_id not in all_invoices_by_id:
+        if inv_id is None or inv_id not in all_invoices_by_id:
             orphan_payments.append(norm_pay)
 
     recon_rows: list[ReconciliationRow] = []
@@ -809,18 +872,22 @@ def analyze_treasury(
     )
 
     def _run(active_session: Session) -> TreasuryReconciliationReport:
-        branches, invoices, payments, movements = load_treasury_tables(
-            active_session,
-            safe_schema,
-            date_from=flt.date_from,
-            effective_to=flt.date_to,
-            branch_ids=flt.branch_ids,
+        branches, invoices, payments, movements, parent_invoices, recon_payments = (
+            load_treasury_tables(
+                active_session,
+                safe_schema,
+                date_from=flt.date_from,
+                effective_to=flt.date_to,
+                branch_ids=flt.branch_ids,
+            )
         )
         report = analyze_treasury_from_records(
             branches=branches,
             invoices=invoices,
             payments=payments,
             movements=movements,
+            parent_invoices=parent_invoices,
+            reconciliation_payments=recon_payments,
             treasury_filter=flt,
             analytics_schema=safe_schema,
         )

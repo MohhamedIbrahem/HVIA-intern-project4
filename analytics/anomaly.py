@@ -39,6 +39,7 @@ from analytics._common import (
     normalize_id_tuple,
     records_from_input,
     to_clean_decimal,
+    to_optional_date,
     to_optional_int,
     validate_analytics_schema,
 )
@@ -69,7 +70,7 @@ class AnomalyFilter(BaseModel):
     window_days: int = Field(default=7, ge=3, le=30)
     z_threshold: float = Field(default=3.0, ge=1.5, le=10.0)
     contamination: float | Literal["auto"] = "auto"
-    random_state: int = 42
+    random_state: int = Field(default=42, ge=0, le=2**32 - 1)
     include_cancelled: bool = False
 
     @field_validator("branch_ids", mode="before")
@@ -227,8 +228,12 @@ def _detect_entity_invoice_outliers(
         bid = to_optional_int(raw.get("branch_id"))
         if branch_set is not None and (bid is None or bid not in branch_set):
             continue
-        cdate = raw.get("cairo_date")
-        if (date_from is not None or date_to is not None) and cdate is None:
+        cdate = to_optional_date(raw.get("cairo_date"))
+        if (date_from is not None or date_to is not None) and (
+            cdate is None
+            or (date_from is not None and cdate < date_from)
+            or (date_to is not None and cdate > date_to)
+        ):
             continue
         seen.add(iid)
         totals.append((iid, float(to_clean_decimal(raw.get("total")))))
@@ -280,6 +285,7 @@ def detect_anomalies_from_records(
     movements: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     calendar_dates: Sequence[Mapping[str, Any]] | pd.DataFrame = (),
     daily_series: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
+    parent_invoices: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
     anomaly_filter: AnomalyFilter | None = None,
     analytics_schema: str = "analytics",
 ) -> AnomalyReport:
@@ -295,6 +301,7 @@ def detect_anomalies_from_records(
         movements=movements,
         calendar_dates=calendar_dates,
         daily_series=daily_series,
+        parent_invoices=parent_invoices,
         date_from=flt.date_from,
         date_to=flt.date_to,
         branch_ids=flt.branch_ids,
@@ -396,6 +403,12 @@ def detect_anomalies_from_records(
         agreement = len(triggered)
         z_val = round(z_scores[i], 3)
         severity = _classify_severity(agreement, z_val)
+        is_outside = obs < disp_low or obs > exp_high
+        bound_phrase = (
+            f"outside expected [{disp_low:.2f}, {exp_high:.2f}]"
+            if is_outside
+            else f"exceeds detector threshold within [{disp_low:.2f}, {exp_high:.2f}]"
+        )
 
         alerts.append(
             AnomalyAlert(
@@ -412,7 +425,7 @@ def detect_anomalies_from_records(
                 z_score=z_val,
                 explanation=(
                     f"{direction.capitalize()} on {dates[i].isoformat()} for {flt.metric}: "
-                    f"observed={obs:.2f} outside expected [{disp_low:.2f}, {exp_high:.2f}] "
+                    f"observed={obs:.2f} {bound_phrase} "
                     f"(z={z_val:.2f}; agreed by {', '.join(triggered)})."
                 ),
             )
@@ -421,17 +434,13 @@ def detect_anomalies_from_records(
     sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     alerts.sort(key=lambda a: (sev_rank[a.severity], -a.detector_agreement, a.alert_date))
 
-    entity_alerts = (
-        _detect_entity_invoice_outliers(
-            invoices,
-            date_from=flt.date_from,
-            date_to=flt.date_to,
-            branch_ids=flt.branch_ids,
-            include_cancelled=flt.include_cancelled,
-            z_threshold=flt.z_threshold,
-        )
-        if invoices
-        else []
+    entity_alerts = _detect_entity_invoice_outliers(
+        invoices,
+        date_from=flt.date_from,
+        date_to=flt.date_to,
+        branch_ids=flt.branch_ids,
+        include_cancelled=flt.include_cancelled,
+        z_threshold=flt.z_threshold,
     )
 
     sev_counts: dict[str, int] = {}
@@ -481,7 +490,7 @@ def detect_anomalies(
     )
 
     def _run(active_session: Session) -> AnomalyReport:
-        cal_dates, invoices, movements = load_time_series_tables(
+        cal_dates, invoices, movements, parent_invoices = load_time_series_tables(
             active_session,
             safe_schema,
             date_from=flt.date_from,
@@ -492,6 +501,7 @@ def detect_anomalies(
             invoices=invoices,
             movements=movements,
             calendar_dates=cal_dates,
+            parent_invoices=parent_invoices,
             anomaly_filter=flt,
             analytics_schema=safe_schema,
         )

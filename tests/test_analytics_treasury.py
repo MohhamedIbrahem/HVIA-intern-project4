@@ -276,6 +276,114 @@ class TestTreasuryCashAndReconciliationUnit:
         )
         app_sess.rollback.assert_called_once()
 
+    def test_coderabbit_fixes_cross_window_parents_partial_scopes_and_pd_na(self):
+        # 1 + 15: Split-method & cross-date invoice should not become orphan or false mismatch
+        all_parents = [
+            {
+                "invoice_id": 100,
+                "branch_id": 1,
+                "is_valid_order": True,
+                "total": Decimal("100.00"),
+                "paid_amount": Decimal("100.00"),
+                "remaining_amount": Decimal("0.00"),
+                "cairo_date": date(2026, 1, 15),
+            },
+            {
+                "invoice_id": 101,
+                "branch_id": 1,
+                "is_valid_order": True,
+                "total": Decimal("100.00"),
+                "paid_amount": Decimal("100.00"),
+                "remaining_amount": Decimal("0.00"),
+                "cairo_date": date(2026, 2, 1),
+            },
+            {
+                "invoice_id": 102,
+                "branch_id": 1,
+                "is_valid_order": False,
+                "total": Decimal("75.00"),
+                "paid_amount": Decimal("75.00"),
+                "remaining_amount": Decimal("0.00"),
+                "cairo_date": date(2026, 1, 20),
+            },
+        ]
+        payments_df = pd.DataFrame(
+            [
+                {
+                    "payment_id": 1,
+                    "invoice_id": 100,
+                    "method": "cash",
+                    "amount": Decimal("40.00"),
+                    "has_proof": True,
+                    "cairo_date": date(2026, 2, 2),
+                },
+                {
+                    "payment_id": 2,
+                    "invoice_id": 101,
+                    "method": "cash",
+                    "amount": Decimal("40.00"),
+                    "has_proof": True,
+                    "cairo_date": date(2026, 2, 2),
+                },
+                {
+                    "payment_id": 3,
+                    "invoice_id": 101,
+                    "method": "card",
+                    "amount": Decimal("60.00"),
+                    "has_proof": True,
+                    "cairo_date": pd.NA,
+                    "paid_at": "2026-02-02T12:00:00Z",
+                },
+                {
+                    "payment_id": 4,
+                    "invoice_id": None,
+                    "branch_id": 1,
+                    "method": "cash",
+                    "amount": Decimal("99.00"),
+                    "has_proof": True,
+                    "is_valid_order": False,
+                    "cairo_date": date(2026, 2, 2),
+                },
+                {
+                    "payment_id": 5,
+                    "invoice_id": 102,
+                    "method": "cash",
+                    "amount": Decimal("75.00"),
+                    "has_proof": True,
+                    "cairo_date": date(2026, 2, 2),
+                },
+            ]
+        )
+        rep = analyze_treasury_from_records(
+            branches=[{"branch_id": 1, "name": "Cairo"}],
+            invoices=[all_parents[1]],
+            parent_invoices=all_parents,
+            payments=payments_df,
+            refunds=[
+                {
+                    "id": 9,
+                    "invoice_id": 101,
+                    "amount": Decimal("30.00"),
+                    "method": "cash",
+                    "cairo_date": date(2026, 2, 2),
+                }
+            ],
+            treasury_filter=TreasuryFilter(
+                date_from=date(2026, 2, 1),
+                date_to=date(2026, 2, 28),
+                methods=["cash"],
+            ),
+        )
+        # Cash flow excludes standalone invalid payment #4 (99) and cancelled inv #102 payment (75),
+        # keeping inv #100 (40) + inv #101 (40) - inv #101 refund (30) = 50.00.
+        assert rep.accounting_summary.payments_total == Decimal("80.00")
+        assert rep.accounting_summary.refunds_total == Decimal("30.00")
+        assert rep.accounting_summary.net_cash == Decimal("50.00")
+        # Payment #1 (parent inv #100 in parent_invoices) and #5 (invalid inv #102) are NOT false orphans
+        assert [r.category for r in rep.reconciliation_report] == ["matched"]
+        assert rep.reconciliation_report[0].invoice_id == 101
+        assert rep.reconciliation_report[0].matched_payments_total == Decimal("100.00")
+
 
 @pytest.mark.integration
 class TestTreasuryReconciliationIntegration:
@@ -290,6 +398,12 @@ class TestTreasuryReconciliationIntegration:
 
         rep = analyze_treasury(session=db_session, require_consistent_snapshot=False)
         sql_net = db_session.execute(
-            text("SELECT COALESCE(SUM(signed_amount), 0) FROM analytics.fact_treasury_movements")
+            text(
+                "SELECT COALESCE(SUM(m.signed_amount), 0) "
+                "FROM analytics.fact_treasury_movements AS m "
+                "LEFT JOIN analytics.fact_invoices AS i "
+                "ON m.source_table IN ('payments', 'refunds') AND m.invoice_id = i.invoice_id "
+                "WHERE NOT (m.source_table IN ('payments', 'refunds') AND i.is_valid_order IS FALSE)"
+            )
         ).scalar_one()
         assert rep.accounting_summary.net_cash == Decimal(str(sql_net)).quantize(Decimal("0.01"))

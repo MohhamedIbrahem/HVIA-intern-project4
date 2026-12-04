@@ -135,6 +135,7 @@ class TestForecastingWalkForwardAndGuardsUnit:
         empty = forecast_from_records(daily_series=())
         assert empty.history_days == 0
         assert empty.trust_level == "low"
+        assert "90 days" in empty.trust_disclaimer
         assert empty.forecast == []
 
         with pytest.raises(PermissionError, match="analytics"):
@@ -160,6 +161,75 @@ class TestForecastingWalkForwardAndGuardsUnit:
             out = generate_forecast()
         assert out.history_days == 0
         app_sess.rollback.assert_called_once()
+
+    def test_coderabbit_fixes_parents_trailing_cal_exact14_and_failed_candidate(self):
+        import pandas as pd
+
+        import analytics.forecasting as fc_mod
+
+        # Finding 2 + 8: parent_invoices validity applies to refunds; trailing cal_dates extend end_d
+        pts = build_continuous_daily_series(
+            invoices=[
+                {"invoice_id": 10, "branch_id": 1, "is_valid_order": True, "total": Decimal("200.00"), "cairo_date": date(2026, 2, 1)},
+            ],
+            parent_invoices=[
+                {"invoice_id": 9, "branch_id": 1, "is_valid_order": False},
+            ],
+            movements=[
+                {"source_table": "refunds", "invoice_id": 9, "amount": Decimal("999.00"), "cairo_date": date(2026, 2, 2)},
+            ],
+            calendar_dates=[
+                {"calendar_date": date(2026, 2, 1)},
+                {"calendar_date": date(2026, 2, 2)},
+                {"calendar_date": date(2026, 2, 3)},
+            ],
+        )
+        assert pts == [
+            (date(2026, 2, 1), 200.0),
+            (date(2026, 2, 2), 0.0),
+            (date(2026, 2, 3), 0.0),
+        ]
+
+        # Finding 7: pd.NA date keys do not crash
+        df_na = pd.DataFrame(
+            [
+                {"date": pd.NA, "cairo_date": pd.NA, "point_date": date(2026, 1, 1), "net_sales": 100.0},
+                {"date": date(2026, 1, 2), "cairo_date": pd.NA, "point_date": pd.NA, "net_sales": 150.0},
+            ]
+        )
+        assert build_continuous_daily_series(daily_series=df_na) == [
+            (date(2026, 1, 1), 100.0),
+            (date(2026, 1, 2), 150.0),
+        ]
+
+        # Finding 9 + 12: exact 14-day series skips CV cleanly rather than using a 13-day fold
+        rep14 = forecast_from_records(
+            daily_series=_synthetic_daily_series(14),
+            forecast_filter=ForecastFilter(horizon_days=7),
+        )
+        assert rep14.walk_forward_folds == []
+        assert rep14.backtest_summary == []
+        assert rep14.selected_model == "seasonal_naive"
+        assert rep14.fallback_used is True
+        assert "90 days" in rep14.trust_disclaimer
+
+        rep10 = forecast_from_records(
+            daily_series=_synthetic_daily_series(10),
+            forecast_filter=ForecastFilter(horizon_days=7),
+        )
+        assert "90 days" in rep10.trust_disclaimer
+
+        # Finding 10 + 11: failing candidate fitter is omitted from summaries; pooled CV metrics work
+        def _boom(*_args, **_kwargs):
+            raise ValueError("synthetic fitter failure")
+
+        with patch.dict(fc_mod._MODEL_FITTERS, {"arima": _boom}):
+            rep_fail = forecast_from_records(
+                daily_series=_synthetic_daily_series(38),
+                forecast_filter=ForecastFilter(horizon_days=7),
+            )
+        assert "arima" not in {s.model_name for s in rep_fail.backtest_summary}
+        assert "arima" not in {f.model_name for f in rep_fail.walk_forward_folds}
 
 
 @pytest.mark.integration

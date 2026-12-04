@@ -155,6 +155,72 @@ class TestAnomalyDetectionUnit:
         ):
             assert sym in analytics.__all__
 
+    def test_coderabbit_fixes_random_state_df_truthiness_and_entity_date_bounds(self):
+        import pandas as pd
+        from pydantic import ValidationError
+
+        # Finding 3: random_state bounds validated upfront
+        with pytest.raises(ValidationError):
+            AnomalyFilter(random_state=-1)
+        with pytest.raises(ValidationError):
+            AnomalyFilter(random_state=2**32)
+
+        # Finding 4 + 6: DataFrame `invoices` does not raise ambiguous truthiness, and
+        # `_detect_entity_invoice_outliers` enforces both `date_from` and `date_to`
+        rows = [
+            {
+                "invoice_id": i,
+                "branch_id": 1,
+                "is_valid_order": True,
+                "total": Decimal("500.00"),
+                "cairo_date": date(2026, 2, 1) + timedelta(days=i % 5),
+            }
+            for i in range(1, 15)
+        ]
+        rows.append(
+            {
+                "invoice_id": 98,
+                "branch_id": 1,
+                "is_valid_order": True,
+                "total": Decimal("5000.00"),
+                "cairo_date": date(2026, 2, 3),
+            }
+        )
+        rows.append(
+            {
+                "invoice_id": 99,
+                "branch_id": 1,
+                "is_valid_order": True,
+                "total": Decimal("9000.00"),
+                "cairo_date": pd.Timestamp("2026-03-15"),
+            }
+        )
+        inv_df = pd.DataFrame(rows)
+        rep = detect_anomalies_from_records(
+            invoices=inv_df,
+            anomaly_filter=AnomalyFilter(
+                date_from=date(2026, 2, 1),
+                date_to=date(2026, 2, 10),
+            ),
+        )
+        entity_ids = {e.invoice_id for e in rep.entity_alerts}
+        assert 98 in entity_ids
+        assert 99 not in entity_ids
+
+        # Finding 5: alert inside expected interval avoids false "outside expected" wording
+        inside_series = [
+            {"date": date(2026, 1, 1) + timedelta(days=i), "net_sales": 100.0 + (i % 2) * 1.0}
+            for i in range(14)
+        ]
+        inside_series[7]["net_sales"] = 104.5
+        rep_in = detect_anomalies_from_records(
+            daily_series=inside_series,
+            anomaly_filter=AnomalyFilter(z_threshold=1.5),
+        )
+        for alert in rep_in.alerts:
+            if alert.expected_low <= alert.observed <= alert.expected_high:
+                assert "outside expected" not in alert.explanation
+
 
 @pytest.mark.integration
 class TestAnomalyDetectionIntegration:

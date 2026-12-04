@@ -336,6 +336,18 @@ _SQL_LOAD_FACT_TREASURY_BY_BRANCH = text(
     'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
     'ORDER BY movement_key'
 )
+_SQL_LOAD_FACT_INVOICE_PARENTS = text(
+    'SELECT invoice_id, branch_id, status, is_draft, is_valid_order '
+    'FROM "analytics".fact_invoices '
+    'ORDER BY invoice_id'
+)
+_SQL_LOAD_FACT_PAYMENTS_FOR_INVOICES = text(
+    'SELECT payment_id, invoice_id, branch_id, amount, method, has_proof, '
+    'is_valid_order, cairo_date '
+    'FROM "analytics".fact_payments '
+    'WHERE invoice_id = ANY(CAST(:inv_ids AS INTEGER[])) '
+    'ORDER BY payment_id'
+)
 
 
 def load_treasury_tables(
@@ -345,13 +357,24 @@ def load_treasury_tables(
     date_from: date | None = None,
     effective_to: date | None = None,
     branch_ids: tuple[int, ...] | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load strictly non-PII `dim_branches`, `fact_invoices`, `fact_payments`, and `fact_treasury_movements`."""
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """
+    Load strictly non-PII `dim_branches`, `fact_invoices`, `fact_payments`, and
+    `fact_treasury_movements`, plus unfiltered parent-invoice metadata and full invoice
+    payment receipts when date or branch filters are active.
+    """
     safe = validate_analytics_schema(analytics_schema)
     _ = quote_ident(safe)
     branches = [dict(r) for r in session.execute(_SQL_LOAD_DIM_BRANCHES).mappings().all()]
     if branch_ids is not None and len(branch_ids) == 0:
-        return branches, [], [], []
+        return branches, [], [], [], [], []
 
     params: dict[str, Any] = {"date_from": date_from, "effective_to": effective_to}
     if branch_ids is not None:
@@ -367,7 +390,30 @@ def load_treasury_tables(
     invoices = [dict(r) for r in session.execute(inv_stmt, params).mappings().all()]
     payments = [dict(r) for r in session.execute(pay_stmt, params).mappings().all()]
     movements = [dict(r) for r in session.execute(trs_stmt, params).mappings().all()]
-    return branches, invoices, payments, movements
+    if date_from is not None or effective_to is not None or branch_ids is not None:
+        parent_invoices = [
+            dict(r) for r in session.execute(_SQL_LOAD_FACT_INVOICE_PARENTS).mappings().all()
+        ]
+        inv_ids = [
+            int(inv["invoice_id"]) for inv in invoices if inv.get("invoice_id") is not None
+        ]
+        recon_payments = (
+            [
+                dict(r)
+                for r in session.execute(
+                    _SQL_LOAD_FACT_PAYMENTS_FOR_INVOICES,
+                    {"inv_ids": inv_ids},
+                )
+                .mappings()
+                .all()
+            ]
+            if inv_ids
+            else []
+        )
+    else:
+        parent_invoices = invoices
+        recon_payments = payments
+    return branches, invoices, payments, movements, parent_invoices, recon_payments
 
 
 def load_time_series_tables(
@@ -377,14 +423,22 @@ def load_time_series_tables(
     date_from: date | None = None,
     effective_to: date | None = None,
     branch_ids: tuple[int, ...] | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load non-PII `dim_dates`, `fact_invoices`, and `fact_treasury_movements` for forecasting/anomaly."""
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """
+    Load non-PII `dim_dates`, `fact_invoices`, and `fact_treasury_movements` for
+    forecasting/anomaly, plus unfiltered parent-invoice metadata when filtered.
+    """
     safe = validate_analytics_schema(analytics_schema)
     _ = quote_ident(safe)
     params: dict[str, Any] = {"date_from": date_from, "effective_to": effective_to}
     cal_dates = [dict(r) for r in session.execute(_SQL_LOAD_DIM_DATES, params).mappings().all()]
     if branch_ids is not None and len(branch_ids) == 0:
-        return cal_dates, [], []
+        return cal_dates, [], [], []
 
     if branch_ids is not None:
         params["branch_ids"] = list(branch_ids)
@@ -396,7 +450,13 @@ def load_time_series_tables(
 
     invoices = [dict(r) for r in session.execute(inv_stmt, params).mappings().all()]
     movements = [dict(r) for r in session.execute(trs_stmt, params).mappings().all()]
-    return cal_dates, invoices, movements
+    if date_from is not None or effective_to is not None or branch_ids is not None:
+        parent_invoices = [
+            dict(r) for r in session.execute(_SQL_LOAD_FACT_INVOICE_PARENTS).mappings().all()
+        ]
+    else:
+        parent_invoices = invoices
+    return cal_dates, invoices, movements, parent_invoices
 
 
 def normalize_customer_metadata(
