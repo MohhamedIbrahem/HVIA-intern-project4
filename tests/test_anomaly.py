@@ -207,18 +207,20 @@ class TestAnomalyDetectionUnit:
         assert 98 in entity_ids
         assert 99 not in entity_ids
 
-        # Finding 18 + 21: alert on display-rounded boundary triggers in-range wording cleanly
+        # Finding 18 + 21 + Review #3 nitpick: raw boundary crossing that rounds back to 115.00
         inside_series = [
             {"date": date(2026, 1, 1), "net_sales": 100.0},
             {"date": date(2026, 1, 2), "net_sales": 100.0},
-            {"date": date(2026, 1, 3), "net_sales": 107.5001},
+            {"date": date(2026, 1, 3), "net_sales": 115.0001},
         ]
         rep_in = detect_anomalies_from_records(
             daily_series=inside_series,
-            anomaly_filter=AnomalyFilter(z_threshold=1.5),
+            anomaly_filter=AnomalyFilter(z_threshold=3.0),
         )
         assert len(rep_in.alerts) >= 1
         last_alert = next(a for a in rep_in.alerts if a.alert_date == date(2026, 1, 3))
+        assert last_alert.observed == 115.0
+        assert last_alert.expected_high == 115.0
         assert last_alert.expected_low <= last_alert.observed <= last_alert.expected_high
         assert "outside expected" not in last_alert.explanation
         assert "exceeds detector threshold within" in last_alert.explanation

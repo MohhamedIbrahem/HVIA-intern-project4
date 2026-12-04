@@ -145,6 +145,26 @@ def df_from_models(models: Sequence[BaseModel], model_cls: type[BaseModel]) -> p
     return pd.DataFrame([m.model_dump() for m in models], columns=cols)
 
 
+def _assert_session_not_autocommit(active_session: Session) -> None:
+    """Reject AUTOCOMMIT SQLAlchemy or DBAPI sessions when consistent snapshots are required."""
+    if not isinstance(active_session, Session):
+        return
+    conn = active_session.connection()
+    get_iso = getattr(conn, "get_isolation_level", None)
+    conn_iso = get_iso() if callable(get_iso) else None
+    if isinstance(conn_iso, str) and conn_iso.strip().upper() == "AUTOCOMMIT":
+        raise ValueError(
+            "Caller transaction cannot run in AUTOCOMMIT mode for consistent snapshots."
+        )
+    raw_conn = getattr(conn, "connection", None)
+    driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
+    if getattr(driver_conn, "autocommit", None) is True:
+        raise ValueError(
+            "Caller DBAPI connection has autocommit=True and cannot "
+            "hold a single consistent snapshot."
+        )
+
+
 def execute_in_readonly_snapshot(
     session: Session | None,
     *,
@@ -155,7 +175,7 @@ def execute_in_readonly_snapshot(
     Execute `fn(active_session)` inside a read-only `REPEATABLE READ` snapshot.
 
     Uses `get_app_session()` when `session is None`, validates non-autocommit
-    consistent snapshot settings on active caller transactions when
+    consistent snapshot settings on caller transactions (both idle and active) when
     `require_consistent_snapshot=True`, and rolls back self-started idle
     transactions in `finally:`.
     """
@@ -184,26 +204,22 @@ def execute_in_readonly_snapshot(
         try:
             if not is_active_tx:
                 started_tx = True
+                if session is not None and require_consistent_snapshot:
+                    _assert_session_not_autocommit(active_session)
                 active_session.execute(
                     text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 )
+                if session is not None and require_consistent_snapshot:
+                    _assert_session_not_autocommit(active_session)
+                    if isinstance(active_session, Session):
+                        conn_in_tx = getattr(active_session.connection(), "in_transaction", None)
+                        if callable(conn_in_tx) and not conn_in_tx():
+                            raise ValueError(
+                                "Idle caller session remained outside a transaction after "
+                                "SET TRANSACTION READ ONLY (autocommit)."
+                            )
             elif session is not None and require_consistent_snapshot:
-                if isinstance(active_session, Session):
-                    conn = active_session.connection()
-                    get_iso = getattr(conn, "get_isolation_level", None)
-                    conn_iso = get_iso() if callable(get_iso) else None
-                    if isinstance(conn_iso, str) and conn_iso.strip().upper() == "AUTOCOMMIT":
-                        raise ValueError(
-                            "Active caller transaction cannot run in AUTOCOMMIT mode for "
-                            "consistent snapshots."
-                        )
-                    raw_conn = getattr(conn, "connection", None)
-                    driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
-                    if getattr(driver_conn, "autocommit", None) is True:
-                        raise ValueError(
-                            "Active caller DBAPI connection has autocommit=True and cannot "
-                            "hold a single consistent snapshot."
-                        )
+                _assert_session_not_autocommit(active_session)
                 iso_raw = active_session.execute(text("SHOW transaction_isolation")).scalar()
                 ro_raw = active_session.execute(text("SHOW transaction_read_only")).scalar()
                 iso_norm = str(iso_raw or "").strip().lower()

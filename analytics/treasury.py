@@ -539,6 +539,16 @@ def analyze_treasury_from_records(
             invoice_branch_lookup=inv_branch_lookup,
         )
 
+    payment_explicit_validity: dict[int, bool] = {}
+    for pay_src in (payments, reconciliation_payments or ()):
+        for raw_pay in records_from_input(pay_src):
+            pid = to_optional_int(raw_pay.get("payment_id"))
+            if pid is None:
+                pid = to_optional_int(raw_pay.get("id"))
+            raw_flag = raw_pay.get("is_valid_order")
+            if pid is not None and not is_missing_scalar(raw_flag):
+                payment_explicit_validity[pid] = bool(raw_flag)
+
     scoped_movements: list[dict[str, Any]] = []
     orphan_refunds: list[dict[str, Any]] = []
 
@@ -559,10 +569,17 @@ def analyze_treasury_from_records(
 
         inv_id = mv["invoice_id"]
         parent_inv = all_invoices_by_id.get(inv_id) if inv_id is not None else None
+        explicit_flag = mv.get("is_valid_order")
+        if (
+            explicit_flag is None
+            and mv["source_table"] == "payments"
+            and mv.get("source_pk") is not None
+        ):
+            explicit_flag = payment_explicit_validity.get(mv["source_pk"])
         if (
             not flt.include_cancelled
             and mv["source_table"] in {"payments", "refunds"}
-            and not _is_linked_record_valid(mv.get("is_valid_order"), parent_inv)
+            and not _is_linked_record_valid(explicit_flag, parent_inv)
         ):
             continue
 

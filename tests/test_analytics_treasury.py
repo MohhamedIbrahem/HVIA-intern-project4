@@ -491,6 +491,66 @@ class TestTreasuryCashAndReconciliationUnit:
         # 1 SET TRANSACTION + 4 base queries (no extra parent/payment/refund queries when empty)
         assert flt_sess.execute.call_count == 5
 
+        # Finding 22 (Review #3): unified movement without explicit flag inherits receipt validity via source_pk
+        rep_mov_no_flag = analyze_treasury_from_records(
+            branches=[{"branch_id": 1, "name": "Cairo"}],
+            invoices=[
+                {
+                    "invoice_id": 200,
+                    "branch_id": 1,
+                    "is_valid_order": True,
+                    "total": Decimal("100.00"),
+                    "paid_amount": Decimal("100.00"),
+                    "remaining_amount": Decimal("0.00"),
+                    "cairo_date": date(2026, 2, 5),
+                }
+            ],
+            payments=[
+                {
+                    "payment_id": 21,
+                    "invoice_id": 200,
+                    "branch_id": 1,
+                    "method": "cash",
+                    "amount": Decimal("100.00"),
+                    "has_proof": True,
+                    "is_valid_order": False,
+                    "cairo_date": date(2026, 2, 5),
+                }
+            ],
+            movements=[
+                {
+                    "movement_key": "payments:21",
+                    "source_table": "payments",
+                    "source_pk": 21,
+                    "invoice_id": 200,
+                    "branch_id": 1,
+                    "method": "cash",
+                    "direction": "IN",
+                    "amount": Decimal("100.00"),
+                    "signed_amount": Decimal("100.00"),
+                    "cairo_date": date(2026, 2, 5),
+                }
+            ],
+        )
+        assert rep_mov_no_flag.accounting_summary.payments_total == Decimal("0.00")
+        assert rep_mov_no_flag.reconciliation_report[0].matched_payments_total == Decimal("0.00")
+
+        # Idle caller session backed by AUTOCOMMIT is rejected cleanly before reads
+        idle_auto_sess = MagicMock(spec=Session)
+        idle_auto_sess.new = set()
+        idle_auto_sess.dirty = set()
+        idle_auto_sess.deleted = set()
+        idle_auto_sess.in_transaction.return_value = False
+        idle_bind = MagicMock()
+        idle_bind.in_transaction.return_value = False
+        idle_auto_sess.get_bind.return_value = idle_bind
+        idle_auto_conn = MagicMock()
+        idle_auto_conn.get_isolation_level.return_value = "AUTOCOMMIT"
+        idle_auto_sess.connection.return_value = idle_auto_conn
+        with pytest.raises(ValueError, match="AUTOCOMMIT"):
+            analyze_treasury(session=idle_auto_sess, require_consistent_snapshot=True)
+        idle_auto_sess.rollback.assert_called_once()
+
 
 @pytest.mark.integration
 class TestTreasuryReconciliationIntegration:
