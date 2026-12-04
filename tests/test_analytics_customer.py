@@ -308,6 +308,106 @@ class TestRetentionAndCohortsUnit:
         )
         assert tag_overdue_loyal == "Frequency Nudge & Tier Incentive"
 
+        # [8] Repeat status overrides segment wording mismatches
+        repeat_new_tag, _ = assign_next_best_action(
+            "New Customers",
+            is_repeat_customer=True,
+            recency_days=5,
+            inter_purchase_days=10.0,
+            global_avg_gap=10.0,
+        )
+        assert repeat_new_tag == "Cross-Sell & Bundle Upsell"
+
+        single_loyal_tag, reason_loyal = assign_next_best_action(
+            "Loyal",
+            is_repeat_customer=False,
+            recency_days=3,
+            inter_purchase_days=None,
+            global_avg_gap=None,
+        )
+        assert single_loyal_tag == "Second-Purchase Welcome Offer"
+        assert "repeat buyer" not in reason_loyal.lower()
+        assert "first-time buyer" in reason_loyal.lower()
+
+    def test_dataframe_na_flags_duplicate_copy_order_cutoff_rfm_scope_and_bounded_silhouette(self):
+        # [5] DataFrame NaN/pd.NA customer flags, [6] rejected copy does not hide later valid copy,
+        # [7] pd.NA is_draft fallback without is_valid_order
+        cust_df = pd.DataFrame(
+            [
+                {"customer_id": 1, "archived": None, "is_duplicate_suspect": None},
+                {"customer_id": 2, "archived": False, "is_duplicate_suspect": pd.NA},
+            ]
+        )
+        inv_df = pd.DataFrame(
+            [
+                # Rejected undated duplicate copy first, followed by valid dated copy of same invoice_id
+                {"invoice_id": 500, "customer_id": 1, "status": "DELIVERED", "is_draft": pd.NA, "total": Decimal("100.00"), "cairo_date": pd.NaT},
+                {"invoice_id": 500, "customer_id": 1, "status": "DELIVERED", "is_draft": pd.NA, "total": Decimal("100.00"), "cairo_date": pd.Timestamp("2026-01-10")},
+                {"invoice_id": 501, "customer_id": 2, "status": "DELIVERED", "is_draft": False, "total": Decimal("250.00"), "cairo_date": pd.Timestamp("2026-02-15")},
+            ]
+        )
+        # [10] date_to earlier than as_of_date: recency uses as_of_date, cohorts stop at date_to month (2026-02)
+        rep = analyze_retention_from_records(
+            cust_df,
+            inv_df,
+            retention_filter=RetentionFilter(
+                date_to=date(2026, 2, 28),
+                as_of_date=date(2026, 4, 1),
+            ),
+        )
+        assert rep.total_active_customers == 2
+        by_cid = {c.customer_id: c for c in rep.customers}
+        assert by_cid[1].recency_days == (date(2026, 4, 1) - date(2026, 1, 10)).days
+        m_df = rep.monthly_cohort_retention_df()
+        assert "period_2" not in m_df.columns  # Only period_0 and period_1 through 2026-02
+
+        # [9] Supplied rfm_report mismatch raises ValueError; matching scope succeeds
+        mismatched_rfm = analyze_rfm_from_records(
+            cust_df,
+            inv_df,
+            rfm_filter=CustomerRFMFilter(branch_ids=[999]),
+        )
+        with pytest.raises(ValueError, match="must match"):
+            analyze_retention_from_records(cust_df, inv_df, rfm_report=mismatched_rfm)
+
+        matching_rfm = analyze_rfm_from_records(
+            cust_df,
+            inv_df,
+            rfm_filter=CustomerRFMFilter(
+                date_to=date(2026, 2, 28),
+                as_of_date=date(2026, 4, 1),
+                n_clusters=2,
+            ),
+        )
+        rep_reused = analyze_retention_from_records(
+            cust_df,
+            inv_df,
+            retention_filter=RetentionFilter(
+                date_to=date(2026, 2, 28),
+                as_of_date=date(2026, 4, 1),
+            ),
+            rfm_report=matching_rfm,
+        )
+        assert rep_reused.total_active_customers == 2
+
+        # [11] Bounded silhouette sample on > 2000 customers runs quickly and stays finite
+        large_customers = [{"customer_id": i} for i in range(1, 2105)]
+        large_invoices = [
+            {
+                "invoice_id": i,
+                "customer_id": i,
+                "is_valid_order": True,
+                "total": Decimal(str(50 + (i % 5) * 120)),
+                "cairo_date": date(2026, 1 + (i % 3), 1 + (i % 25)),
+            }
+            for i in range(1, 2105)
+        ]
+        large_rfm = analyze_rfm_from_records(large_customers, large_invoices)
+        assert large_rfm.scored_customer_count == 2104
+        assert large_rfm.silhouette_score is not None
+        assert math.isfinite(large_rfm.silhouette_score)
+        assert large_rfm.kmeans_note is not None and "2000 stratified samples" in large_rfm.kmeans_note
+
 
 # ---------------------------------------------------------------------------
 # Unit Tests — Security, Snapshot Guards & Package Exports
@@ -315,18 +415,22 @@ class TestRetentionAndCohortsUnit:
 class TestCustomerAnalyticsGuardsAndExports:
     """Verify schema isolation, ORM/snapshot guards, and lazy exports."""
 
-    @pytest.mark.parametrize("bad_schema", ["raw", "staging", "public", "dq_audit"])
+    @pytest.mark.parametrize("bad_schema", ["raw", "staging", "public", "dq_audit", "not_in_allowlist"])
     def test_non_analytics_schema_rejected(self, bad_schema: str):
         with pytest.raises(PermissionError, match="analytics"):
             analyze_rfm(analytics_schema=bad_schema)
         with pytest.raises(PermissionError, match="analytics"):
             analyze_retention(analytics_schema=bad_schema)
 
-    def test_inverted_dates_and_pending_orm_rejected(self):
+    def test_inverted_dates_bare_string_branch_and_pending_orm_rejected(self):
         with pytest.raises(ValueError, match="date_from"):
             CustomerRFMFilter(date_from=date(2026, 3, 10), date_to=date(2026, 3, 1))
         with pytest.raises(ValueError, match="as_of_date"):
             RetentionFilter(date_from=date(2026, 3, 10), as_of_date=date(2026, 3, 1))
+        with pytest.raises(TypeError, match="bare string"):
+            CustomerRFMFilter(branch_ids="12")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="bare string"):
+            RetentionFilter(branch_ids=b"12")  # type: ignore[arg-type]
 
         pending = MagicMock(spec=Session)
         pending.new = {object()}
@@ -368,8 +472,22 @@ class TestCustomerAnalyticsGuardsAndExports:
         mock_app.assert_called_once_with()
         assert rep.total_active_customers == 0
         executed_sql = [str(c.args[0]) for c in app_sess.execute.call_args_list]
-        assert executed_sql[0] == "SET TRANSACTION READ ONLY"
+        assert executed_sql[0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
         app_sess.rollback.assert_called_once()
+
+        # [4] Empty branch_ids=() skips fact_invoices query completely after loading dim_customers
+        empty_branch_sess = MagicMock(spec=Session)
+        empty_branch_sess.new = set()
+        empty_branch_sess.dirty = set()
+        empty_branch_sess.deleted = set()
+        empty_branch_sess.in_transaction.return_value = False
+        empty_branch_sess.get_bind.return_value = app_bind
+        empty_branch_sess.execute.side_effect = [MagicMock(), empty_res]
+        with patch("analytics._common.get_app_session") as mock_app2:
+            mock_app2.return_value.__enter__.return_value = empty_branch_sess
+            rep_empty_b = analyze_rfm(branch_ids=[])
+        assert rep_empty_b.scored_customer_count == 0
+        assert empty_branch_sess.execute.call_count == 2  # SET TRANSACTION + dim_customers only
 
     def test_lazy_exports_preserve_all_phase4_modules(self):
         assert analytics.analyze_rfm is analyze_rfm
@@ -445,3 +563,34 @@ class TestCustomerAnalyticsIntegration:
         assert sum(r.cohort_size for r in retention.monthly_cohorts) == retention.total_active_customers
         assert all(r.retention_pct_by_period[0] == Decimal("100.00") for r in retention.monthly_cohorts)
         assert all(c.customer_label == f"Customer #{c.customer_id}" for c in rfm.customers)
+
+        # Filtered SQL pushdown parity (branch_ids + date_from, and empty branch_ids=[])
+        first_branch = db_session.execute(
+            text(
+                "SELECT branch_id FROM analytics.fact_invoices "
+                "WHERE is_valid_order IS TRUE AND branch_id IS NOT NULL ORDER BY branch_id LIMIT 1"
+            )
+        ).scalar_one()
+        rfm_b = analyze_rfm(
+            session=db_session,
+            branch_ids=[int(first_branch)],
+            date_from=date(2025, 1, 1),
+            require_consistent_snapshot=False,
+        )
+        sql_b = db_session.execute(
+            text(
+                "SELECT COUNT(DISTINCT customer_id) AS custs "
+                "FROM analytics.fact_invoices "
+                "WHERE is_valid_order IS TRUE AND branch_id = :bid AND cairo_date >= :dfrom"
+            ),
+            {"bid": int(first_branch), "dfrom": date(2025, 1, 1)},
+        ).scalar_one()
+        assert rfm_b.scored_customer_count == int(sql_b)
+        assert (
+            analyze_rfm(
+                session=db_session,
+                branch_ids=[],
+                require_consistent_snapshot=False,
+            ).scored_customer_count
+            == 0
+        )

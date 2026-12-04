@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from data_quality.rules._utils import quote_ident
 from db.connection import get_app_session
-from db.queries import begin_repeatable_read_sync, validate_schema_name
+from db.queries import validate_schema_name
 from etl.transform import _to_decimal, compute_is_valid_order
 
 _T = TypeVar("_T")
@@ -33,12 +33,11 @@ SHARE_SCALE = Decimal("0.01")
 
 def validate_analytics_schema(analytics_schema: str) -> str:
     """Enforce read access strictly to the `analytics` star schema."""
-    safe = validate_schema_name(analytics_schema)
-    if safe not in ANALYTICS_READ_SCHEMAS:
+    if analytics_schema not in ANALYTICS_READ_SCHEMAS:
         raise PermissionError(
-            f"Analytics engine may only query {sorted(ANALYTICS_READ_SCHEMAS)}, got {safe!r}"
+            f"Analytics engine may only query {sorted(ANALYTICS_READ_SCHEMAS)}, got {analytics_schema!r}"
         )
-    return safe
+    return validate_schema_name(analytics_schema)
 
 
 def is_missing_scalar(val: Any) -> bool:
@@ -100,6 +99,8 @@ def normalize_id_tuple(val: Any) -> tuple[int, ...] | None:
     """Deduplicate an optional sequence of integer IDs while preserving `0`."""
     if val is None:
         return None
+    if isinstance(val, (str, bytes)):
+        raise TypeError("ID filter sequence must not be a bare string or bytes.")
     seen: list[int] = []
     for item in val:
         parsed = to_optional_int(item)
@@ -168,8 +169,9 @@ def execute_in_readonly_snapshot(
         try:
             if not is_active_tx:
                 started_tx = True
-                begin_repeatable_read_sync(active_session)
-                active_session.execute(text("SET TRANSACTION READ ONLY"))
+                active_session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
             elif session is not None and require_consistent_snapshot:
                 if isinstance(active_session, Session):
                     conn = active_session.connection()
@@ -212,39 +214,67 @@ def execute_in_readonly_snapshot(
         return _run(own_session)
 
 
+_SQL_LOAD_DIM_CUSTOMERS = text(
+    'SELECT customer_id, raw_customer_id, phone_valid, '
+    'is_duplicate_suspect, archived, created_cairo_date '
+    'FROM "analytics".dim_customers ORDER BY customer_id'
+)
+_SQL_LOAD_FACT_INVOICES_ALL_BRANCHES = text(
+    'SELECT invoice_id, customer_id, branch_id, status, is_draft, '
+    'is_valid_order, subtotal, discount_amount, total, paid_amount, '
+    'remaining_amount, cairo_date '
+    'FROM "analytics".fact_invoices '
+    'WHERE (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY invoice_id'
+)
+_SQL_LOAD_FACT_INVOICES_BY_BRANCH = text(
+    'SELECT invoice_id, customer_id, branch_id, status, is_draft, '
+    'is_valid_order, subtotal, discount_amount, total, paid_amount, '
+    'remaining_amount, cairo_date '
+    'FROM "analytics".fact_invoices '
+    'WHERE branch_id = ANY(CAST(:branch_ids AS INTEGER[])) '
+    'AND (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY invoice_id'
+)
+
+
+def _to_bool_flag(val: Any, *, default: bool = False) -> bool:
+    return default if is_missing_scalar(val) else bool(val)
+
+
 def load_customer_and_invoice_tables(
     session: Session,
     analytics_schema: str,
+    *,
+    date_from: date | None = None,
+    effective_to: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load strictly non-PII `dim_customers` and `fact_invoices` projections."""
+    """Load strictly non-PII `dim_customers` and filtered `fact_invoices` projections."""
     safe = validate_analytics_schema(analytics_schema)
-    q = quote_ident(safe)
+    # Keep quote_ident check explicit even though `safe` is pinned to `"analytics"`.
+    _ = quote_ident(safe)
 
     customers = [
         dict(r)
-        for r in session.execute(
-            text(
-                f"SELECT customer_id, raw_customer_id, phone_valid, "
-                f"is_duplicate_suspect, archived, created_cairo_date "
-                f"FROM {q}.dim_customers ORDER BY customer_id"
-            )
-        )
-        .mappings()
-        .all()
+        for r in session.execute(_SQL_LOAD_DIM_CUSTOMERS).mappings().all()
     ]
-    invoices = [
-        dict(r)
-        for r in session.execute(
-            text(
-                f"SELECT invoice_id, customer_id, branch_id, status, is_draft, "
-                f"is_valid_order, subtotal, discount_amount, total, paid_amount, "
-                f"remaining_amount, cairo_date "
-                f"FROM {q}.fact_invoices ORDER BY invoice_id"
-            )
-        )
-        .mappings()
-        .all()
-    ]
+    if branch_ids is not None and len(branch_ids) == 0:
+        return customers, []
+
+    params: dict[str, Any] = {
+        "date_from": date_from,
+        "effective_to": effective_to,
+    }
+    if branch_ids is not None:
+        stmt = _SQL_LOAD_FACT_INVOICES_BY_BRANCH
+        params["branch_ids"] = list(branch_ids)
+    else:
+        stmt = _SQL_LOAD_FACT_INVOICES_ALL_BRANCHES
+
+    invoices = [dict(r) for r in session.execute(stmt, params).mappings().all()]
     return customers, invoices
 
 
@@ -261,8 +291,8 @@ def normalize_customer_metadata(
             continue
         meta[cid] = {
             "customer_id": cid,
-            "is_duplicate_suspect": bool(row.get("is_duplicate_suspect", False)),
-            "archived": bool(row.get("archived", False)),
+            "is_duplicate_suspect": _to_bool_flag(row.get("is_duplicate_suspect"), default=False),
+            "archived": _to_bool_flag(row.get("archived"), default=False),
             "phone_valid": (
                 None if is_missing_scalar(row.get("phone_valid")) else bool(row.get("phone_valid"))
             ),
@@ -299,7 +329,6 @@ def filter_customer_invoices(
             inv_id = to_optional_int(raw_inv.get("id"))
         if inv_id is None or inv_id in seen_invoice_ids:
             continue
-        seen_invoice_ids.add(inv_id)
 
         cid = to_optional_int(raw_inv.get("customer_id"))
         if cid is None:
@@ -310,11 +339,12 @@ def filter_customer_invoices(
             continue
 
         is_valid_raw = raw_inv.get("is_valid_order")
-        is_valid = (
-            bool(is_valid_raw)
-            if not is_missing_scalar(is_valid_raw)
-            else compute_is_valid_order(raw_inv.get("status"), raw_inv.get("is_draft"))
-        )
+        if not is_missing_scalar(is_valid_raw):
+            is_valid = bool(is_valid_raw)
+        else:
+            status_val = None if is_missing_scalar(raw_inv.get("status")) else raw_inv.get("status")
+            draft_val = False if is_missing_scalar(raw_inv.get("is_draft")) else raw_inv.get("is_draft")
+            is_valid = compute_is_valid_order(status_val, draft_val)
         if not include_cancelled and not is_valid:
             continue
 
@@ -330,6 +360,7 @@ def filter_customer_invoices(
         if branch_set is not None and (branch_id is None or branch_id not in branch_set):
             continue
 
+        seen_invoice_ids.add(inv_id)
         scoped.append(
             {
                 "invoice_id": inv_id,

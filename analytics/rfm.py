@@ -288,9 +288,40 @@ def _fit_kmeans_clusters(
             "KMeans produced a single degenerate cluster; silhouette_score unavailable.",
         )
 
-    sil = round(float(silhouette_score(scaled, raw_labels)), 6)
-    if not np.isfinite(sil):
-        sil = None  # type: ignore[assignment]
+    silhouette_sample_limit = 2000
+    note: str | None = None
+    if n_samples <= silhouette_sample_limit:
+        sil_raw = float(silhouette_score(scaled, raw_labels))
+        sil: float | None = round(sil_raw, 6) if np.isfinite(sil_raw) else None
+    else:
+        rng = np.random.default_rng(42)
+        chosen: list[int] = []
+        used: set[int] = set()
+        per_cluster_seed = max(1, min(10, silhouette_sample_limit // max(2, len(unique_labels))))
+        for lbl in unique_labels:
+            idx_for_lbl = np.flatnonzero(raw_labels == lbl)
+            take = min(len(idx_for_lbl), per_cluster_seed)
+            picks = rng.choice(idx_for_lbl, size=take, replace=False).tolist()
+            chosen.extend(picks)
+            used.update(picks)
+        remaining_need = silhouette_sample_limit - len(chosen)
+        if remaining_need > 0:
+            pool = np.array([i for i in range(n_samples) if i not in used], dtype=np.intp)
+            extra = rng.choice(pool, size=min(remaining_need, len(pool)), replace=False).tolist()
+            chosen.extend(extra)
+        sample_idx = np.sort(np.array(chosen[:silhouette_sample_limit], dtype=np.intp))
+        sample_labels = raw_labels[sample_idx]
+        n_sample_clusters = len(np.unique(sample_labels))
+        if n_sample_clusters < 2 or n_sample_clusters >= len(sample_idx):
+            sil = None
+            note = "Silhouette sample lacked >= 2 distinct populated clusters."
+        else:
+            sil_raw = float(silhouette_score(scaled[sample_idx], sample_labels))
+            sil = round(sil_raw, 6) if np.isfinite(sil_raw) else None
+            note = (
+                f"Bounded silhouette computed on {len(sample_idx)} stratified samples "
+                f"(out of {n_samples} customers)."
+            )
 
     # Deterministic relabeling: cluster 0 has highest mean monetary spend.
     by_label_spend: dict[int, list[Decimal]] = defaultdict(list)
@@ -306,7 +337,7 @@ def _fit_kmeans_clusters(
     )
     remap = {old_lbl: new_idx for new_idx, old_lbl in enumerate(ordered_old_labels)}
     mapped_labels: list[int | None] = [remap[int(lbl)] for lbl in raw_labels.tolist()]
-    return mapped_labels, effective_k, sil, None
+    return mapped_labels, effective_k, sil, note
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +561,18 @@ def analyze_rfm(
     )
 
     def _run(active_session: Session) -> RFMAnalysisReport:
-        customers, invoices = load_customer_and_invoice_tables(active_session, safe_schema)
+        effective_to = (
+            min(flt.date_to, flt.as_of_date)
+            if flt.date_to is not None and flt.as_of_date is not None
+            else (flt.as_of_date if flt.as_of_date is not None else flt.date_to)
+        )
+        customers, invoices = load_customer_and_invoice_tables(
+            active_session,
+            safe_schema,
+            date_from=flt.date_from,
+            effective_to=effective_to,
+            branch_ids=flt.branch_ids,
+        )
         report = analyze_rfm_from_records(
             customers=customers,
             invoices=invoices,

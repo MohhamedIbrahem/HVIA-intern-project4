@@ -280,11 +280,21 @@ def assign_next_best_action(
     is_overdue = expected_gap is not None and recency_days > max(7.0, expected_gap * 1.5)
 
     if segment == "Champions":
+        if not is_repeat_customer:
+            return (
+                "Second-Purchase Welcome Offer",
+                "High-spend recent first-time buyer; incentivize conversion into a repeat customer.",
+            )
         return (
             "VIP Loyalty & Early Access",
             "High recency, frequency, and spend qualify customer for VIP perks and early drops.",
         )
     if segment == "Loyal":
+        if not is_repeat_customer:
+            return (
+                "Second-Purchase Welcome Offer",
+                "Recent first-time buyer; incentivize conversion into a repeat customer.",
+            )
         if is_overdue:
             return (
                 "Frequency Nudge & Tier Incentive",
@@ -295,6 +305,16 @@ def assign_next_best_action(
             "Consistent repeat buyer; recommend complementary seasonal bundles.",
         )
     if segment == "New Customers":
+        if is_repeat_customer:
+            if is_overdue:
+                return (
+                    "Frequency Nudge & Tier Incentive",
+                    "Recent repeat buyer showing longer gap; prompt next order with tier perk.",
+                )
+            return (
+                "Cross-Sell & Bundle Upsell",
+                "Recent repeat buyer; recommend complementary product bundles.",
+            )
         return (
             "Second-Purchase Welcome Offer",
             "Recent first-time buyer; incentivize conversion into a repeat customer.",
@@ -331,7 +351,12 @@ def analyze_retention_from_records(
     rfm_report: RFMAnalysisReport | None = None,
     analytics_schema: str = "analytics",
 ) -> RetentionAnalysisReport:
-    """Compute repeat purchase rate, inter-purchase cadence, cohort matrices, and NBA tags."""
+    """
+    Compute repeat purchase rate, inter-purchase cadence, cohort matrices, and NBA tags.
+
+    When `rfm_report` is supplied, its schema, scope filters, and effective
+    `as_of_date` must match the retention analysis scope (raises `ValueError` otherwise).
+    """
     safe_schema = validate_analytics_schema(analytics_schema)
     flt = retention_filter or RetentionFilter()
 
@@ -356,19 +381,37 @@ def analyze_retention_from_records(
 
     ref_date = flt.as_of_date or flt.date_to or max(inv["cairo_date"] for inv in scoped_invoices)
 
-    rfm = rfm_report or analyze_rfm_from_records(
-        customers=customers,
-        invoices=invoices,
-        rfm_filter=CustomerRFMFilter(
-            date_from=flt.date_from,
-            date_to=flt.date_to,
-            as_of_date=ref_date,
-            branch_ids=flt.branch_ids,
-            include_cancelled=flt.include_cancelled,
-            include_archived=flt.include_archived,
-        ),
-        analytics_schema=safe_schema,
+    expected_rfm_filter = CustomerRFMFilter(
+        date_from=flt.date_from,
+        date_to=flt.date_to,
+        as_of_date=ref_date,
+        branch_ids=flt.branch_ids,
+        include_cancelled=flt.include_cancelled,
+        include_archived=flt.include_archived,
     )
+    if rfm_report is not None:
+        rfm_effective_as_of = rfm_report.filters.as_of_date or rfm_report.as_of_date
+        if (
+            rfm_report.analytics_schema != safe_schema
+            or rfm_report.filters.date_from != expected_rfm_filter.date_from
+            or rfm_report.filters.date_to != expected_rfm_filter.date_to
+            or rfm_report.filters.branch_ids != expected_rfm_filter.branch_ids
+            or rfm_report.filters.include_cancelled != expected_rfm_filter.include_cancelled
+            or rfm_report.filters.include_archived != expected_rfm_filter.include_archived
+            or rfm_effective_as_of != ref_date
+        ):
+            raise ValueError(
+                "Supplied `rfm_report` scope/filters/effective as_of_date must match the "
+                "retention analysis scope."
+            )
+        rfm = rfm_report
+    else:
+        rfm = analyze_rfm_from_records(
+            customers=customers,
+            invoices=invoices,
+            rfm_filter=expected_rfm_filter,
+            analytics_schema=safe_schema,
+        )
     segment_by_cid: dict[int, RFMSegment] = {r.customer_id: r.segment for r in rfm.customers}
 
     orders_by_customer: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -460,14 +503,15 @@ def analyze_retention_from_records(
         else Decimal("0.00")
     )
 
+    observed_through = min(flt.date_to, ref_date) if flt.date_to is not None else ref_date
     monthly_cohorts = _build_cohort_rows(
         orders_by_customer,
-        ref_date=ref_date,
+        ref_date=observed_through,
         granularity="monthly",
     )
     weekly_cohorts = _build_cohort_rows(
         orders_by_customer,
-        ref_date=ref_date,
+        ref_date=observed_through,
         granularity="weekly",
     )
 
@@ -514,7 +558,18 @@ def analyze_retention(
     )
 
     def _run(active_session: Session) -> RetentionAnalysisReport:
-        customers, invoices = load_customer_and_invoice_tables(active_session, safe_schema)
+        effective_to = (
+            min(flt.date_to, flt.as_of_date)
+            if flt.date_to is not None and flt.as_of_date is not None
+            else (flt.as_of_date if flt.as_of_date is not None else flt.date_to)
+        )
+        customers, invoices = load_customer_and_invoice_tables(
+            active_session,
+            safe_schema,
+            date_from=flt.date_from,
+            effective_to=effective_to,
+            branch_ids=flt.branch_ids,
+        )
         report = analyze_retention_from_records(
             customers=customers,
             invoices=invoices,
