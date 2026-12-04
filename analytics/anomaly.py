@@ -492,33 +492,30 @@ def detect_anomalies(
         include_cancelled=include_cancelled,
     )
 
-    def _run(active_session: Session) -> AnomalyReport:
-        cal_dates, invoices, movements, parent_invoices = load_time_series_tables(
+    cal_dates, invoices, movements, parent_invoices = execute_in_readonly_snapshot(
+        session,
+        require_consistent_snapshot=require_consistent_snapshot,
+        fn=lambda active_session: load_time_series_tables(
             active_session,
             safe_schema,
             date_from=flt.date_from,
             effective_to=flt.date_to,
             branch_ids=flt.branch_ids,
-        )
-        report = detect_anomalies_from_records(
-            invoices=invoices,
-            movements=movements,
-            calendar_dates=cal_dates,
-            parent_invoices=parent_invoices,
-            anomaly_filter=flt,
-            analytics_schema=safe_schema,
-        )
-        logger.info(
-            "Anomaly detection complete: schema=%s, days=%d, ml_used=%s, alerts=%d",
-            safe_schema,
-            report.series_length,
-            report.ml_used,
-            len(report.alerts),
-        )
-        return report
-
-    return execute_in_readonly_snapshot(
-        session,
-        require_consistent_snapshot=require_consistent_snapshot,
-        fn=_run,
+        ),
     )
+    report = detect_anomalies_from_records(
+        invoices=invoices,
+        movements=movements,
+        calendar_dates=cal_dates,
+        parent_invoices=parent_invoices,
+        anomaly_filter=flt,
+        analytics_schema=safe_schema,
+    )
+    logger.info(
+        "Anomaly detection complete: schema=%s, days=%d, ml_used=%s, alerts=%d",
+        safe_schema,
+        report.series_length,
+        report.ml_used,
+        len(report.alerts),
+    )
+    return report

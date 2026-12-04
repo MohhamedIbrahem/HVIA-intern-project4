@@ -751,34 +751,31 @@ def generate_forecast(
         clamp_non_negative=clamp_non_negative,
     )
 
-    def _run(active_session: Session) -> ForecastReport:
-        cal_dates, invoices, movements, parent_invoices = load_time_series_tables(
+    cal_dates, invoices, movements, parent_invoices = execute_in_readonly_snapshot(
+        session,
+        require_consistent_snapshot=require_consistent_snapshot,
+        fn=lambda active_session: load_time_series_tables(
             active_session,
             safe_schema,
             date_from=flt.date_from,
             effective_to=flt.date_to,
             branch_ids=flt.branch_ids,
-        )
-        report = forecast_from_records(
-            invoices=invoices,
-            movements=movements,
-            calendar_dates=cal_dates,
-            parent_invoices=parent_invoices,
-            forecast_filter=flt,
-            analytics_schema=safe_schema,
-        )
-        logger.info(
-            "Forecast complete: schema=%s, history_days=%d, model=%s, trust=%s, horizon=%d",
-            safe_schema,
-            report.history_days,
-            report.selected_model,
-            report.trust_level,
-            len(report.forecast),
-        )
-        return report
-
-    return execute_in_readonly_snapshot(
-        session,
-        require_consistent_snapshot=require_consistent_snapshot,
-        fn=_run,
+        ),
     )
+    report = forecast_from_records(
+        invoices=invoices,
+        movements=movements,
+        calendar_dates=cal_dates,
+        parent_invoices=parent_invoices,
+        forecast_filter=flt,
+        analytics_schema=safe_schema,
+    )
+    logger.info(
+        "Forecast complete: schema=%s, history_days=%d, model=%s, trust=%s, horizon=%d",
+        safe_schema,
+        report.history_days,
+        report.selected_model,
+        report.trust_level,
+        len(report.forecast),
+    )
+    return report

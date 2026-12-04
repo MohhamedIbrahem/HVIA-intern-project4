@@ -134,11 +134,25 @@ class TestAnomalyDetectionUnit:
         empty_res = MagicMock()
         empty_res.mappings.return_value.all.return_value = []
         app_sess.execute.side_effect = [MagicMock(), empty_res, empty_res, empty_res]
-        with patch("analytics._common.get_app_session") as mock_app:
+        orig_detect = detect_anomalies_from_records
+
+        def _check_closed_first(**kwargs):
+            app_sess.rollback.assert_called_once()
+            mock_app.return_value.__exit__.assert_called_once()
+            return orig_detect(**kwargs)
+
+        with (
+            patch("analytics._common.get_app_session") as mock_app,
+            patch(
+                "analytics.anomaly.detect_anomalies_from_records",
+                side_effect=_check_closed_first,
+            ) as spy_detect,
+        ):
             mock_app.return_value.__enter__.return_value = app_sess
             empty_rep = detect_anomalies()
         assert empty_rep.series_length == 0
         app_sess.rollback.assert_called_once()
+        spy_detect.assert_called_once()
 
         # Lazy package exports for P4-T04, P4-T05, P4-T06 alongside P4-T01..P4-T03
         assert callable(analytics.analyze_treasury)

@@ -156,11 +156,25 @@ class TestForecastingWalkForwardAndGuardsUnit:
         empty_res = MagicMock()
         empty_res.mappings.return_value.all.return_value = []
         app_sess.execute.side_effect = [MagicMock(), empty_res, empty_res, empty_res]
-        with patch("analytics._common.get_app_session") as mock_app:
+        orig_forecast = forecast_from_records
+
+        def _check_closed_first(**kwargs):
+            app_sess.rollback.assert_called_once()
+            mock_app.return_value.__exit__.assert_called_once()
+            return orig_forecast(**kwargs)
+
+        with (
+            patch("analytics._common.get_app_session") as mock_app,
+            patch(
+                "analytics.forecasting.forecast_from_records",
+                side_effect=_check_closed_first,
+            ) as spy_compute,
+        ):
             mock_app.return_value.__enter__.return_value = app_sess
             out = generate_forecast()
         assert out.history_days == 0
         app_sess.rollback.assert_called_once()
+        spy_compute.assert_called_once()
 
     def test_coderabbit_fixes_parents_trailing_cal_exact14_and_failed_candidate(self):
         import pandas as pd

@@ -910,43 +910,40 @@ def analyze_treasury(
         include_cancelled=include_cancelled,
     )
 
-    def _run(active_session: Session) -> TreasuryReconciliationReport:
-        (
-            branches,
-            invoices,
-            payments,
-            movements,
-            parent_invoices,
-            recon_payments,
-            recon_refunds,
-        ) = load_treasury_tables(
+    (
+        branches,
+        invoices,
+        payments,
+        movements,
+        parent_invoices,
+        recon_payments,
+        recon_refunds,
+    ) = execute_in_readonly_snapshot(
+        session,
+        require_consistent_snapshot=require_consistent_snapshot,
+        fn=lambda active_session: load_treasury_tables(
             active_session,
             safe_schema,
             date_from=flt.date_from,
             effective_to=flt.date_to,
             branch_ids=flt.branch_ids,
-        )
-        report = analyze_treasury_from_records(
-            branches=branches,
-            invoices=invoices,
-            payments=payments,
-            movements=movements,
-            parent_invoices=parent_invoices,
-            reconciliation_payments=recon_payments,
-            reconciliation_movements=recon_refunds,
-            treasury_filter=flt,
-            analytics_schema=safe_schema,
-        )
-        logger.info(
-            "Treasury reconciliation complete: schema=%s, net_cash=%s, mismatches=%d",
-            safe_schema,
-            report.accounting_summary.net_cash,
-            report.total_mismatch_count,
-        )
-        return report
-
-    return execute_in_readonly_snapshot(
-        session,
-        require_consistent_snapshot=require_consistent_snapshot,
-        fn=_run,
+        ),
     )
+    report = analyze_treasury_from_records(
+        branches=branches,
+        invoices=invoices,
+        payments=payments,
+        movements=movements,
+        parent_invoices=parent_invoices,
+        reconciliation_payments=recon_payments,
+        reconciliation_movements=recon_refunds,
+        treasury_filter=flt,
+        analytics_schema=safe_schema,
+    )
+    logger.info(
+        "Treasury reconciliation complete: schema=%s, net_cash=%s, mismatches=%d",
+        safe_schema,
+        report.accounting_summary.net_cash,
+        report.total_mismatch_count,
+    )
+    return report
