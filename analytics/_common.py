@@ -109,6 +109,21 @@ def normalize_id_tuple(val: Any) -> tuple[int, ...] | None:
     return tuple(seen)
 
 
+def normalize_str_tuple(val: Any) -> tuple[str, ...] | None:
+    """Deduplicate an optional sequence of stripped strings while rejecting bare str/bytes."""
+    if val is None:
+        return None
+    if isinstance(val, (str, bytes)):
+        raise TypeError("String filter sequence must not be a bare string or bytes.")
+    seen: list[str] = []
+    for item in val:
+        if not is_missing_scalar(item):
+            s = str(item).strip()
+            if s and s not in seen:
+                seen.append(s)
+    return tuple(seen)
+
+
 def records_from_input(
     data: Sequence[Mapping[str, Any]] | pd.DataFrame | None,
 ) -> list[dict[str, Any]]:
@@ -276,6 +291,112 @@ def load_customer_and_invoice_tables(
 
     invoices = [dict(r) for r in session.execute(stmt, params).mappings().all()]
     return customers, invoices
+
+
+_SQL_LOAD_DIM_BRANCHES = text(
+    'SELECT branch_id, name, active FROM "analytics".dim_branches ORDER BY branch_id'
+)
+_SQL_LOAD_DIM_DATES = text(
+    'SELECT calendar_date FROM "analytics".dim_dates '
+    'WHERE (CAST(:date_from AS DATE) IS NULL OR calendar_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR calendar_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY calendar_date'
+)
+_SQL_LOAD_FACT_PAYMENTS_ALL = text(
+    'SELECT payment_id, invoice_id, branch_id, amount, method, has_proof, '
+    'is_valid_order, cairo_date '
+    'FROM "analytics".fact_payments '
+    'WHERE (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY payment_id'
+)
+_SQL_LOAD_FACT_PAYMENTS_BY_BRANCH = text(
+    'SELECT payment_id, invoice_id, branch_id, amount, method, has_proof, '
+    'is_valid_order, cairo_date '
+    'FROM "analytics".fact_payments '
+    'WHERE branch_id = ANY(CAST(:branch_ids AS INTEGER[])) '
+    'AND (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY payment_id'
+)
+_SQL_LOAD_FACT_TREASURY_ALL = text(
+    'SELECT movement_key, source_table, source_pk, branch_id, method, direction, '
+    'amount, signed_amount, transaction_type, invoice_id, partner_id, cairo_date '
+    'FROM "analytics".fact_treasury_movements '
+    'WHERE (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY movement_key'
+)
+_SQL_LOAD_FACT_TREASURY_BY_BRANCH = text(
+    'SELECT movement_key, source_table, source_pk, branch_id, method, direction, '
+    'amount, signed_amount, transaction_type, invoice_id, partner_id, cairo_date '
+    'FROM "analytics".fact_treasury_movements '
+    'WHERE branch_id = ANY(CAST(:branch_ids AS INTEGER[])) '
+    'AND (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY movement_key'
+)
+
+
+def load_treasury_tables(
+    session: Session,
+    analytics_schema: str,
+    *,
+    date_from: date | None = None,
+    effective_to: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load strictly non-PII `dim_branches`, `fact_invoices`, `fact_payments`, and `fact_treasury_movements`."""
+    safe = validate_analytics_schema(analytics_schema)
+    _ = quote_ident(safe)
+    branches = [dict(r) for r in session.execute(_SQL_LOAD_DIM_BRANCHES).mappings().all()]
+    if branch_ids is not None and len(branch_ids) == 0:
+        return branches, [], [], []
+
+    params: dict[str, Any] = {"date_from": date_from, "effective_to": effective_to}
+    if branch_ids is not None:
+        params["branch_ids"] = list(branch_ids)
+        inv_stmt = _SQL_LOAD_FACT_INVOICES_BY_BRANCH
+        pay_stmt = _SQL_LOAD_FACT_PAYMENTS_BY_BRANCH
+        trs_stmt = _SQL_LOAD_FACT_TREASURY_BY_BRANCH
+    else:
+        inv_stmt = _SQL_LOAD_FACT_INVOICES_ALL_BRANCHES
+        pay_stmt = _SQL_LOAD_FACT_PAYMENTS_ALL
+        trs_stmt = _SQL_LOAD_FACT_TREASURY_ALL
+
+    invoices = [dict(r) for r in session.execute(inv_stmt, params).mappings().all()]
+    payments = [dict(r) for r in session.execute(pay_stmt, params).mappings().all()]
+    movements = [dict(r) for r in session.execute(trs_stmt, params).mappings().all()]
+    return branches, invoices, payments, movements
+
+
+def load_time_series_tables(
+    session: Session,
+    analytics_schema: str,
+    *,
+    date_from: date | None = None,
+    effective_to: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load non-PII `dim_dates`, `fact_invoices`, and `fact_treasury_movements` for forecasting/anomaly."""
+    safe = validate_analytics_schema(analytics_schema)
+    _ = quote_ident(safe)
+    params: dict[str, Any] = {"date_from": date_from, "effective_to": effective_to}
+    cal_dates = [dict(r) for r in session.execute(_SQL_LOAD_DIM_DATES, params).mappings().all()]
+    if branch_ids is not None and len(branch_ids) == 0:
+        return cal_dates, [], []
+
+    if branch_ids is not None:
+        params["branch_ids"] = list(branch_ids)
+        inv_stmt = _SQL_LOAD_FACT_INVOICES_BY_BRANCH
+        trs_stmt = _SQL_LOAD_FACT_TREASURY_BY_BRANCH
+    else:
+        inv_stmt = _SQL_LOAD_FACT_INVOICES_ALL_BRANCHES
+        trs_stmt = _SQL_LOAD_FACT_TREASURY_ALL
+
+    invoices = [dict(r) for r in session.execute(inv_stmt, params).mappings().all()]
+    movements = [dict(r) for r in session.execute(trs_stmt, params).mappings().all()]
+    return cal_dates, invoices, movements
 
 
 def normalize_customer_metadata(
