@@ -540,7 +540,7 @@ def analyze_treasury_from_records(
         )
 
     payment_explicit_validity: dict[int, bool] = {}
-    for pay_src in (payments, reconciliation_payments or ()):
+    for pay_src in (payments, reconciliation_payments):
         for raw_pay in records_from_input(pay_src):
             pid = to_optional_int(raw_pay.get("payment_id"))
             if pid is None:

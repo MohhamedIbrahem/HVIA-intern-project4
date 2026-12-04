@@ -505,18 +505,34 @@ class TestTreasuryCashAndReconciliationUnit:
                     "cairo_date": date(2026, 2, 5),
                 }
             ],
-            payments=[
-                {
-                    "payment_id": 21,
-                    "invoice_id": 200,
-                    "branch_id": 1,
-                    "method": "cash",
-                    "amount": Decimal("100.00"),
-                    "has_proof": True,
-                    "is_valid_order": False,
-                    "cairo_date": date(2026, 2, 5),
-                }
-            ],
+            payments=pd.DataFrame(
+                [
+                    {
+                        "payment_id": 21,
+                        "invoice_id": 200,
+                        "branch_id": 1,
+                        "method": "cash",
+                        "amount": Decimal("100.00"),
+                        "has_proof": True,
+                        "is_valid_order": False,
+                        "cairo_date": date(2026, 2, 5),
+                    }
+                ]
+            ),
+            reconciliation_payments=pd.DataFrame(
+                [
+                    {
+                        "payment_id": 21,
+                        "invoice_id": 200,
+                        "branch_id": 1,
+                        "method": "cash",
+                        "amount": Decimal("100.00"),
+                        "has_proof": True,
+                        "is_valid_order": False,
+                        "cairo_date": date(2026, 2, 5),
+                    }
+                ]
+            ),
             movements=[
                 {
                     "movement_key": "payments:21",
