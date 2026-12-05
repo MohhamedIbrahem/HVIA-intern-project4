@@ -61,7 +61,10 @@ _SQL_META_CATEGORIES = text(
     'ORDER BY category_name'
 )
 _SQL_META_PAYMENT_METHODS = text(
-    "SELECT DISTINCT COALESCE(NULLIF(TRIM(LOWER(method)), ''), 'unknown') AS method "
+    "SELECT DISTINCT COALESCE(NULLIF(TRIM(LOWER(method)), ''), 'unspecified') AS method "
+    'FROM "analytics".fact_treasury_movements '
+    'UNION '
+    "SELECT DISTINCT COALESCE(NULLIF(TRIM(LOWER(method)), ''), 'unspecified') AS method "
     'FROM "analytics".fact_payments '
     'ORDER BY method'
 )
@@ -82,7 +85,7 @@ def load_filter_metadata_uncached(
     *,
     session: Session | None = None,
 ) -> dict[str, Any]:
-    """Load non-PII sidebar filter options (`dim_dates`, `dim_branches`, `dim_sales_people`, `dim_products`, `fact_payments`)."""
+    """Load non-PII sidebar filter options (`dim_dates`, `dim_branches`, `dim_sales_people`, `dim_products`, `fact_treasury_movements`, `fact_payments`)."""
     safe = validate_analytics_schema(analytics_schema)
     _ = quote_ident(safe)
 

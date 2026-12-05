@@ -643,8 +643,8 @@ def build_nba_bar_figure(retention: RetentionAnalysisReport) -> go.Figure:
     df = retention.next_best_action_summary_df()
     return build_bar_chart(
         df,
-        x="next_best_action",
-        y="customer_count",
+        x="customer_count",
+        y="next_best_action",
         title="Next Best Action Queue · الإجراء المقترح التالي",
         x_title="Customers",
         y_title="Recommended Action",
@@ -770,17 +770,18 @@ def build_mismatch_breakdown_figure(report: TreasuryReconciliationReport) -> go.
             title="Discrepancy Categories · تصنيف الفروقات",
             message="Zero discrepancies detected in scope · جميع الفواتير مطابقة",
         )
-    return build_bar_chart(
+    fig = build_bar_chart(
         pd.DataFrame(rows),
-        x="category",
-        y="count",
+        x="count",
+        y="category",
         title="Reconciliation Discrepancies by Category · الفروقات حسب التصنيف",
         x_title="Count",
         y_title="Discrepancy Category",
         orientation="h",
-        color=BI_COLORS["danger"],
         height=340,
     )
+    fig.update_traces(marker_color=BI_COLORS["danger"])
+    return fig
 
 
 def filter_reconciliation_rows(
@@ -988,3 +989,17 @@ def build_anomaly_timeline_figure(anomaly_report: AnomalyReport) -> go.Figure:
         height=340,
         show_legend=True,
     )
+
+
+def prepare_alerts_export_df(df: pd.DataFrame | None) -> pd.DataFrame:
+    """Return an export-safe copy of alerts with sequence fields joined as strings."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=list(df.columns) if df is not None else [])
+    export_df = df.copy()
+    if "detectors_triggered" in export_df.columns:
+        export_df["detectors_triggered"] = export_df["detectors_triggered"].map(
+            lambda vals: ", ".join(str(v) for v in vals)
+            if isinstance(vals, (list, tuple, set))
+            else ("" if vals is None else str(vals))
+        )
+    return export_df

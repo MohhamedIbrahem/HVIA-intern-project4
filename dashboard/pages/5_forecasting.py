@@ -41,6 +41,7 @@ from dashboard.components.page_helpers import (
     build_decomposition_figure,
     build_forecast_fan_figure,
     build_forecast_kpi_cards,
+    prepare_alerts_export_df,
 )
 
 _METRIC_LABELS: dict[ForecastMetric, str] = {
@@ -326,7 +327,7 @@ render_export_buttons(
         "Backtest_Summary": backtest_df,
         "Walk_Forward_Folds": forecast_report.walk_forward_folds_df(),
         "Decomposition": forecast_report.decomposition_df(),
-        "Daily_Anomalies": alerts_df,
+        "Daily_Anomalies": prepare_alerts_export_df(alerts_df),
         "Invoice_Anomalies": entity_df,
     },
     metadata={

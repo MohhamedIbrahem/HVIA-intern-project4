@@ -48,6 +48,7 @@ from dashboard.components.page_helpers import (
     build_cohort_retention_heatmap,
     build_decomposition_figure,
     build_forecast_fan_figure,
+    build_mismatch_breakdown_figure,
     build_nba_bar_figure,
     build_pricing_scatter_figure,
     build_rfm_scatter_figure,
@@ -55,6 +56,7 @@ from dashboard.components.page_helpers import (
     build_treasury_branch_figure,
     build_treasury_waterfall_figure,
     filter_reconciliation_rows,
+    prepare_alerts_export_df,
 )
 from db.connection import DatabaseQueryError
 
@@ -564,7 +566,9 @@ class TestCustomer360Page:
         assert len(build_rfm_scatter_figure(rfm_rep.customers_df()).data) >= 1
         assert len(build_cohort_retention_heatmap(ret_rep, granularity="monthly").data) == 1
         assert len(build_cohort_retention_heatmap(ret_rep, granularity="weekly").data) == 1
-        assert len(build_nba_bar_figure(ret_rep).data) == 1
+        nba_fig = build_nba_bar_figure(ret_rep)
+        assert len(nba_fig.data) == 1
+        assert sum(float(v) for v in nba_fig.data[0].x) > 0
 
 
 _SYNTHETIC_TREASURY_INVOICES = [
@@ -743,6 +747,11 @@ class TestTreasuryReconPage:
         rep = _fake_analyze_treasury()
         assert len(build_treasury_waterfall_figure(rep.accounting_summary).data) == 1
         assert len(build_treasury_branch_figure(rep).data) == 1
+        mismatch_fig = build_mismatch_breakdown_figure(rep)
+        assert len(mismatch_fig.data) == 1
+        assert mismatch_fig.data[0].type == "bar"
+        assert sum(float(v) for v in mismatch_fig.data[0].x) == pytest.approx(1.0)
+        assert mismatch_fig.data[0].marker.color == "#DC2626"
         filtered = filter_reconciliation_rows(rep.reconciliation_report_df(), ["invoice_payment_mismatch"])
         assert len(filtered) == 1
 
@@ -884,3 +893,10 @@ class TestForecastingPage:
         assert len(build_decomposition_figure(fc_rep, component="seasonal").data) == 1
         assert len(build_decomposition_figure(fc_rep, component="residual").data) == 1
         assert build_anomaly_timeline_figure(anom_rep) is not None
+
+        alerts_export_df = prepare_alerts_export_df(anom_rep.alerts_df())
+        assert not alerts_export_df.empty
+        xlsx_bytes = dataframes_to_excel_bytes({"Daily_Anomalies": alerts_export_df})
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+        ws = wb["Daily_Anomalies"]
+        assert ws.max_row >= 2
