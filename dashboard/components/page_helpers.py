@@ -8,8 +8,8 @@ page files concise and enables deterministic unit verification alongside `AppTes
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Literal
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
 import pandas as pd
 import plotly.express as px
@@ -1003,3 +1003,94 @@ def prepare_alerts_export_df(df: pd.DataFrame | None) -> pd.DataFrame:
             else ("" if vals is None else str(vals))
         )
     return export_df
+
+
+# ---------------------------------------------------------------------------
+# Home Overview & DQ Helpers (P5-T07)
+# ---------------------------------------------------------------------------
+def build_home_dq_kpi_cards(dq_overview: Mapping[str, Any]) -> list[KPICardSpec]:
+    """Build 4 KPI cards summarizing ETL volume and Data Quality before/after results."""
+    t1_before = int(dq_overview.get("tier1_scoped_before", 0) or 0)
+    t1_rem = int(dq_overview.get("tier1_scoped_remaining", 0) or 0)
+    regressions = int(dq_overview.get("regressions_detected", 0) or 0)
+    dq_passed = dq_overview.get("dq_passed")
+    table_count = int(dq_overview.get("table_count", 0) or 0)
+    raw_rows = int(dq_overview.get("raw_total_rows", 0) or 0)
+    analytics_rows = int(dq_overview.get("analytics_total_rows", 0) or 0)
+    before_issues = int(dq_overview.get("before_total_issues", 0) or 0)
+    after_raw_issues = int(dq_overview.get("after_raw_column_issues", 0) or 0)
+    repaired = max(before_issues - after_raw_issues, 0)
+
+    if dq_passed is True:
+        val_status = "PASSED"
+    elif dq_passed is False:
+        val_status = "FAILED"
+    else:
+        val_status = "PENDING"
+
+    return [
+        KPICardSpec(
+            label="Tier-1 Scoped Repairs",
+            ar_label="إصلاحات الجودة التلقائية",
+            value=f"{t1_before} -> {t1_rem}",
+            format_kind="raw",
+            delta=f"{regressions} regressions",
+            delta_color="normal" if t1_rem == 0 and regressions == 0 else "off",
+        ),
+        KPICardSpec(
+            label="Pandera & Parity Gate",
+            ar_label="بوابة التحقق والتكافؤ",
+            value=val_status,
+            format_kind="raw",
+            delta=f"{table_count} raw tables",
+            delta_color="normal" if dq_passed is True else "off",
+        ),
+        KPICardSpec(
+            label="Analytics Warehouse Rows",
+            ar_label="سجلات مستودع التحليلات",
+            value=analytics_rows,
+            format_kind="count",
+            delta=f"From {raw_rows:,} raw rows",
+            delta_color="off",
+        ),
+        KPICardSpec(
+            label="Baseline -> Raw Col Deltas",
+            ar_label="المشكلات المُعالجة",
+            value=repaired,
+            format_kind="count",
+            delta=f"{before_issues:,} audited baseline",
+            delta_color="off",
+        ),
+    ]
+
+
+def build_dq_comparison_figure(dq_overview: Mapping[str, Any]) -> go.Figure:
+    """Build grouped Before vs After bar chart by Data Quality dimension."""
+    rows = dq_overview.get("dimension_comparison")
+    if not isinstance(rows, list) or not rows:
+        return make_empty_figure(
+            title="Data Quality Audit by Dimension · تدقيق جودة البيانات",
+            message="Run Phase 2/3 DQ validation to view before/after comparison · لا توجد تقارير جودة",
+        )
+    long_rows: list[dict[str, Any]] = []
+    for row in rows:
+        dim = str(row.get("dimension", ""))
+        long_rows.append({"Dimension": dim, "Stage": "Before (raw)", "Issues": int(row.get("before", 0))})
+        long_rows.append({"Dimension": dim, "Stage": "After (staging)", "Issues": int(row.get("after", 0))})
+    fig = px.bar(
+        pd.DataFrame(long_rows),
+        x="Dimension",
+        y="Issues",
+        color="Stage",
+        barmode="group",
+        text_auto=".2s",
+        color_discrete_sequence=[BI_COLORS["muted"], BI_COLORS["primary"]],
+    )
+    return apply_bi_layout(
+        fig,
+        title="Data Quality Before vs After by Dimension · جودة البيانات قبل وبعد",
+        x_title="DQ Dimension",
+        y_title="Tracked Findings",
+        height=370,
+        show_legend=True,
+    )

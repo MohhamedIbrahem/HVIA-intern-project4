@@ -9,8 +9,10 @@ database exceptions so credentials or DSNs never leak into browser error banners
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import date
+from pathlib import Path
 from typing import Any, Literal
 
 import streamlit as st
@@ -18,6 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from ai.client import OllamaClient
 from analytics._common import execute_in_readonly_snapshot, validate_analytics_schema
 from analytics.anomaly import detect_anomalies
 from analytics.forecasting import ForecastMetric, generate_forecast
@@ -27,8 +30,9 @@ from analytics.retention import analyze_retention
 from analytics.rfm import analyze_rfm
 from analytics.treasury import analyze_treasury
 from config.logging_config import get_logger
+from config.settings import PROJECT_ROOT, get_settings
 from data_quality.rules._audit_common import quote_ident
-from db.connection import DatabaseConnectionError, DatabaseQueryError
+from db.connection import DatabaseConnectionError, DatabaseQueryError, app_health_check
 
 logger = get_logger("dashboard.data_loaders")
 
@@ -356,3 +360,132 @@ def log_and_format_error(stage: str, exc: Exception) -> str:
     else:
         logger.warning("%s execution error (%s)", stage, type(exc).__name__)
     return format_safe_db_error(exc)
+
+
+def _read_json_if_exists(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_dq_overview_uncached(reports_dir: Path | None = None) -> dict[str, Any]:
+    """Load non-PII Data Quality before/after and ETL pipeline summary metrics."""
+    base_dir = reports_dir or (PROJECT_ROOT / "reports")
+    dq_data = _read_json_if_exists(base_dir / "data_quality_final_report.json")
+    etl_data = _read_json_if_exists(base_dir / "etl_pipeline_summary.json")
+
+    comparison = dq_data.get("comparison") if isinstance(dq_data.get("comparison"), dict) else {}
+    before_dims = (
+        comparison.get("counts_by_dimension_before")
+        if isinstance(comparison.get("counts_by_dimension_before"), dict)
+        else {}
+    )
+    after_dims = (
+        comparison.get("counts_by_dimension_after")
+        if isinstance(comparison.get("counts_by_dimension_after"), dict)
+        else {}
+    )
+    all_dims = sorted(set(before_dims) | set(after_dims))
+    dimension_comparison = [
+        {
+            "dimension": dim,
+            "before": int(before_dims.get(dim, 0)),
+            "after": int(after_dims.get(dim, 0)),
+        }
+        for dim in all_dims
+    ]
+
+    checkpoints_raw = etl_data.get("checkpoints") if isinstance(etl_data.get("checkpoints"), list) else []
+    checkpoints = [
+        {
+            "step_name": str(cp.get("step_name", "")),
+            "status": str(cp.get("status", "UNKNOWN")),
+            "duration_seconds": float(cp.get("duration_seconds") or 0.0),
+        }
+        for cp in checkpoints_raw
+        if isinstance(cp, dict)
+    ]
+    raw_manifest = etl_data.get("raw_manifest") if isinstance(etl_data.get("raw_manifest"), dict) else {}
+    load_cp = next((cp for cp in checkpoints_raw if isinstance(cp, dict) and cp.get("step_name") == "load_analytics"), {})
+    load_detail = load_cp.get("detail") if isinstance(load_cp.get("detail"), dict) else {}
+    parity_cp = next(
+        (cp for cp in checkpoints_raw if isinstance(cp, dict) and cp.get("step_name") == "verify_parity_and_integrity"),
+        {},
+    )
+    parity_detail = parity_cp.get("detail") if isinstance(parity_cp.get("detail"), dict) else {}
+
+    return {
+        "dq_report_available": bool(dq_data),
+        "etl_report_available": bool(etl_data),
+        "dq_passed": bool(dq_data.get("passed", False)) if dq_data else None,
+        "before_total_issues": int(comparison.get("before_total_issues", 0) or 0),
+        "after_raw_column_issues": int(comparison.get("after_raw_column_issues", 0) or 0),
+        "tier1_scoped_before": int(comparison.get("tier1_scoped_before", 0) or 0),
+        "tier1_scoped_remaining": int(comparison.get("tier1_scoped_remaining", 0) or 0),
+        "regressions_detected": int(comparison.get("regressions_detected", 0) or 0),
+        "dimension_comparison": dimension_comparison,
+        "etl_status": str(etl_data.get("status", "UNKNOWN")) if etl_data else "UNKNOWN",
+        "etl_duration_seconds": float(etl_data.get("duration_seconds") or 0.0) if etl_data else 0.0,
+        "table_count": int(raw_manifest.get("table_count", 0) or 0),
+        "raw_total_rows": int(raw_manifest.get("total_rows", 0) or 0),
+        "analytics_total_rows": int(load_detail.get("total_rows_loaded", 0) or 0),
+        "parity_ok": bool(parity_detail.get("parity_ok", False)) if etl_data else False,
+        "checkpoints": checkpoints,
+    }
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_dq_overview() -> dict[str, Any]:
+    """Cached Data Quality & ETL summary metrics (`ttl=300` seconds)."""
+    return load_dq_overview_uncached()
+
+
+def load_system_health_uncached() -> dict[str, Any]:
+    """Probe PostgreSQL `hvia_app`, local Ollama runtime, and latest ETL checkpoint state."""
+    db_ok = False
+    try:
+        db_ok = bool(app_health_check())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Database health probe failed (%s)", type(exc).__name__)
+
+    ollama_ok = False
+    ollama_model = "local"
+    try:
+        ollama_model = get_settings().ollama_model
+        ollama_ok = bool(OllamaClient(connect_timeout=1.5).is_available(require_model=True))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Ollama health probe failed (%s)", type(exc).__name__)
+
+    dq = load_dq_overview_uncached()
+    etl_status = dq["etl_status"]
+    if not dq["etl_report_available"]:
+        etl_state = "unknown"
+    elif etl_status == "COMPLETED" and dq["parity_ok"]:
+        etl_state = "ok"
+    else:
+        etl_state = "warn"
+
+    return {
+        "db": {
+            "state": "ok" if db_ok else "error",
+            "label": "PostgreSQL Connected" if db_ok else "PostgreSQL Offline",
+        },
+        "etl": {
+            "state": etl_state,
+            "label": f"ETL Last Run: {etl_status}" if dq["etl_report_available"] else "ETL Last Run: Unknown",
+        },
+        "ollama": {
+            "state": "ok" if ollama_ok else "warn",
+            "label": f"Ollama Ready ({ollama_model})" if ollama_ok else f"Ollama Offline ({ollama_model})",
+        },
+    }
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_system_health() -> dict[str, Any]:
+    """Cached platform health summary (`ttl=60` seconds)."""
+    return load_system_health_uncached()
