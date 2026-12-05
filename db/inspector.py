@@ -876,6 +876,16 @@ def render_schema_markdown(metadata: SchemaMetadata) -> str:
                 )
         lines.append("")
 
+    lines.extend(
+        [
+            "---",
+            "",
+            "## Related Schemas",
+            "",
+            "For the populated analytical star schema (`analytics` · 11 tables) and governance audit tables (`dq_audit` · 7 tables), see [analytics_and_audit_schema.md](analytics_and_audit_schema.md).",
+        ]
+    )
+
     return "\n".join(lines).rstrip() + "\n"
 
 

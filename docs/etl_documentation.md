@@ -7,7 +7,7 @@
 ## 1. Pipeline Guarantees
 
 1. **Idempotency:** Running `python -m etl.pipeline` repeatedly produces identical star-schema row counts and financial aggregates via MVCC-safe transactional cleanup and deterministic sorting (`etl/load.py`).
-2. **Source Immutability:** `etl/extract.py` computes deterministic table-level and schema-level SHA-256 checksums (`compute_schema_checksum`) before and after execution (`verify_source_integrity`), failing if `raw` changes mid-run or post-run.
+2. **Source Immutability:** `etl/extract.py` computes deterministic table-level and schema-level SHA-256 checksums (`compute_schema_checksum`) before and after execution and compares them (`verify_source_integrity`), failing if pre- and post-run snapshots differ. Note that any changes made and reverted between those two snapshots are not detected.
 3. **Historical Price Preservation:** `fact_invoices` and `fact_invoice_items` preserve source order prices, discounts, shipping, and line totals verbatim (`unit_sale_price`, `unit_cost_price`, `line_total`). Catalog price edits live separately in `dim_products`.
 4. **Full Audit Lineage:** Every analytics invoice record links back to `staging.invoices` and `raw.invoices` via `dq_audit.lineage_links`.
 
@@ -22,7 +22,7 @@
 | 3 | `populate_review_queue` | `data_quality/review_queue.py` | Detects financial discrepancies (`113`), duplicate clusters (`110`), and validator-rejected/human-gated Tier-2 items into `dq_audit.review_queue`. |
 | 4 | `transform_star_schema` | `etl/transform.py` | Shapes in-memory `TransformBundle`: 5 dimensions (`dim_branches`, `dim_sales_people`, `dim_customers`, `dim_products`, continuous `dim_dates`), 5 facts (`fact_invoices`, `fact_invoice_items`, `fact_payments`, `fact_expenses`, `fact_treasury_movements`), and `dq_summary_metrics`. |
 | 5 | `load_analytics` | `etl/load.py` | Creates/widens tables (`NUMERIC(18, 6)` `margin_pct`), performs transactional MVCC reload (`4,548` total star-schema rows), grants `SELECT` to `amira_readonly`, and records `lineage_links`. |
-| 6 | `verify_parity_and_integrity` | `etl/pipeline.py`, `etl/extract.py` | Verifies `fact_invoices` / `fact_invoice_items` row counts and decimal financial sums match `raw` identically, and confirms `raw` SHA-256 checksum is untouched. |
+| 6 | `verify_parity_and_integrity` | `etl/pipeline.py`, `etl/extract.py` | Compares `raw` pre-run checksum/financial totals against the in-memory `TransformBundle` lists (`fact_invoices`, `fact_invoice_items`) and tracked insert-helper row counts (`load_summary.table_row_counts`), and confirms the pre/post `raw` SHA-256 checksums match. Persisted `analytics` table values are verified separately by `data_quality/validator.py`. |
 
 ---
 
@@ -47,9 +47,9 @@ Computed purely from historical unit figures (or catalog prices for `dim_product
   - `Invalid (zero price)` when `unit_sale <= 0` (preserving exact loss metrics such as `-cost * qty`)
 
 ### Unified 6-Source Treasury Bridge (`fact_treasury_movements`)
-Normalizes inflows (`IN`, `+amount`) and outflows (`OUT`, `-amount`) across all 6 monetary sources (`classify_treasury_direction`):
-- **Inflows (`IN`):** `treasury_additions`, `payments`, positive `partner_transactions` (deposits/contributions)
-- **Outflows (`OUT`):** `refunds`, `expenses`, `supplier_payments`, partner withdrawals/distributions
+Combines all 6 monetary sources using `classify_treasury_direction`:
+- **Inflows (`IN`):** `treasury_additions`, `payments`, positive `partner_transactions` (deposits/contributions) — keeps source `amount` (`signed_amount = amount`).
+- **Outflows (`OUT`):** `refunds`, `expenses`, `supplier_payments`, partner withdrawals/distributions — negates source `amount` (`signed_amount = -amount`) without normalizing its magnitude via `abs()`. Consequently, a negative source `amount` under an outflow category yields `direction="OUT"` with a positive `signed_amount`.
 
 ---
 

@@ -49,5 +49,5 @@ flowchart LR
 ## 4. Sync vs. Async & Concurrency Decisions
 
 - **Profiler & DB Inspection:** `db/connection.py` provides per-event-loop `AsyncEngine` instances keyed by `WeakKeyDictionary` alongside an event-loop `asyncio.Semaphore` (`_ASYNC_MAX_CONCURRENCY`), preventing cross-loop future collisions in `pytest-asyncio` and async profiling workloads.
-- **Analytics & BI Requests:** Synchronized via `get_app_session()` inside `execute_in_readonly_snapshot(...)` (`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`) with explicit transaction cleanup in `finally:` so idle read transactions never linger across pooled Streamlit reruns.
+- **Analytics & BI Requests:** Synchronized via `get_app_session()` inside `execute_in_readonly_snapshot(...)` (`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`), which rolls back in `finally:` **only transactions started by the helper itself**. When a caller supplies an already-active transaction, the caller must commit or roll it back afterward or that transaction may remain idle and retain its snapshot across pooled Streamlit reruns.
 - **Local AI Calls:** `OllamaClient` isolates connect timeouts (`5.0s`, `1.5s` for advisory UI health probes), read timeouts (`30.0s`), and cold first-load warm-up timeouts (`60.0s`), degrading cleanly to deterministic-only processing if local Ollama is offline or times out.
