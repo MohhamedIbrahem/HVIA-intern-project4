@@ -1380,6 +1380,24 @@ def render_docs_quality_summary(report: ValidationReport) -> str:
         f"| Overall Tier-1 Issues (Source Cols) | {comp.tier1_before:,} | {comp.tier1_after_raw_columns:,} | {comp.tier1_after_raw_columns - comp.tier1_before:+,} |",
         f"| Unexpected Regressions | — | {comp.regressions_detected} | {comp.regressions_detected} |",
         "",
+        "## Metric Scope (read before comparing totals)",
+        "",
+        (
+            f"- **Not a like-for-like total:** the `{comp.before_total_issues:,}` pre-repair figure scans `raw` business "
+            f"columns only, while the `{comp.after_total_issues:,}` post-repair figure also scans staging DQ metadata "
+            f"columns (`_dq_flags`, `name_normalized`, `_canonical_product_name`, `_matched_product_name`, ...). "
+            f"`{comp.after_total_issues - comp.after_raw_column_issues:,}` post-repair hits come from those metadata "
+            f"columns; the like-for-like source-column total is `{comp.before_total_issues:,}` -> "
+            f"`{comp.after_raw_column_issues:,}` (Tier-1 subset `{comp.tier1_before:,}` -> "
+            f"`{comp.tier1_after_raw_columns:,}`)."
+        ),
+        (
+            "- **Tier-2 is human-gated:** AI cluster/manual-match suggestions the validator does not accept are queued in "
+            "`dq_audit.review_queue`, so `tier2_product_clusters_resolved` / `tier2_manual_matches_applied` can legitimately "
+            "be `0` in a valid run. Product clusters that collapse to one identical normalized name are canonicalized "
+            "deterministically and flagged `DUPLICATE_PRODUCT_IDENTICAL_NAME`."
+        ),
+        "",
         "## Why Remaining Diagnostic Findings Persist Intentionally",
         "",
         (

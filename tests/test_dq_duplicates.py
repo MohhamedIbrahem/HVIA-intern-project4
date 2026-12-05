@@ -557,6 +557,7 @@ class TestDuplicatesIntegration:
         assert "@gmail.com" not in json_txt
         assert "!DISABLED_NON_HASH!" not in json_txt
 
+    @pytest.mark.reset_tables("staging")
     def test_postgres_savepoint_detects_duplicates_phones_catalog_and_orphans_without_flushing_orm(
         self, db_session
     ):

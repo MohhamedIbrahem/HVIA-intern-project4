@@ -184,6 +184,51 @@ class TestRepairsIntegration:
         ).scalar_one()
         assert batch_status == "COMPLETED"
 
+    @pytest.mark.reset_tables("analytics")
+    def test_identical_normalized_product_names_are_canonicalized_not_dropped(self, db_session):
+        """Tier-1 can collapse a cluster to one distinct name; it must still be resolved and flagged."""
+        db_session.execute(text("CREATE SCHEMA IF NOT EXISTS analytics"))
+        db_session.execute(text("DROP TABLE IF EXISTS analytics.products CASCADE"))
+        db_session.execute(
+            text(
+                "CREATE TABLE analytics.products ("
+                "id integer PRIMARY KEY, name varchar(120), category_id integer)"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO analytics.products VALUES "
+                "(1, '  شاي\u200b أخضر  ', NULL),"
+                "(2, 'شاي أخضر', NULL)"
+            )
+        )
+
+        mock_client = MagicMock(spec=OllamaClient)
+        mock_client.is_available.return_value = True
+        report = run_repairs(
+            session=db_session,
+            source_schema="analytics",
+            target_schema="staging",
+            advisor=AIAdvisor(client=mock_client),
+            executed_by="pytest_identical_cluster",
+        )
+
+        assert report.tier1_product_clusters_canonicalized == 1
+        assert report.tier2_product_clusters_resolved == 0
+        mock_client.generate_json.assert_not_called()
+
+        rows = db_session.execute(
+            text(
+                "SELECT id, name, _canonical_product_name, _dq_flags, _dq_status "
+                "FROM staging.products ORDER BY id"
+            )
+        ).mappings().all()
+        assert [r["name"] for r in rows] == ["شاي أخضر", "شاي أخضر"]
+        assert {r["_canonical_product_name"] for r in rows} == {"شاي أخضر"}
+        assert all("DUPLICATE_PRODUCT_IDENTICAL_NAME" in r["_dq_flags"] for r in rows)
+        assert {r["_dq_status"] for r in rows} == {"TIER1_REPAIRED"}
+
+    @pytest.mark.reset_tables("analytics")
     def test_synthetic_tier1_and_mocked_ai_tier2_repairs_with_audit_trail(self, db_session):
         """
         Build a miniature dirty source schema (`analytics`) -> `staging`, run Tier-1
@@ -354,6 +399,7 @@ class TestRepairsIntegration:
         ).scalar_one()
         assert ai_cnt >= 2
 
+    @pytest.mark.reset_tables("analytics")
     def test_coderabbit_edge_cases_schema_guards_ambiguity_and_parity_rollback(
         self, db_session, monkeypatch
     ):
@@ -502,6 +548,7 @@ class TestRepairsIntegration:
         ).scalar_one()
         assert fail_status == "FAILED"
 
+    @pytest.mark.reset_tables("analytics")
     def test_step3b_sanitized_catalog_lookup_and_collision_ambiguity(self, db_session):
         """
         Catalog names containing PII sanitize cleanly in AIAdvisor prompts (`EMAIL_***`)

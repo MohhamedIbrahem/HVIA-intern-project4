@@ -16,6 +16,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from db.inspector import (
@@ -273,10 +274,13 @@ class TestInspectorIntegration:
         assert ("invoices", "number", "non_unique_identifier") not in weak_pairs
 
     def test_valid_missing_schema_logs_warning_and_returns_empty(
-        self, db_app_session: Session, caplog
+        self, db_session: Session, caplog
     ):
+        # A live ETL run may have committed `staging`; drop it inside the test
+        # savepoint (rolled back on teardown) so the missing-schema path is testable.
+        db_session.execute(text("DROP SCHEMA IF EXISTS staging CASCADE"))
         with caplog.at_level(logging.WARNING):
-            meta = inspect_schema(db_app_session, schema="staging")
+            meta = inspect_schema(db_session, schema="staging")
 
         assert meta.schema_name == "staging"
         assert meta.table_count == 0

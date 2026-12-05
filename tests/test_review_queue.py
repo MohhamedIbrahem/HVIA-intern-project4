@@ -220,6 +220,7 @@ class TestReviewQueueIntegration:
             assert isinstance(cc["member_pks"], list) and len(cc["member_pks"]) >= 2
             assert cc["ai_suggestion_json"]["action"] == "FLAG_ONLY_HUMAN_REVIEW"
 
+    @pytest.mark.reset_tables("analytics")
     def test_review_lifecycle_transitions_and_linked_audit_updates(self, db_session):
         """
         Verify Tier-2 AI suggestions, financial arithmetic mismatches, and Tier-3 records
