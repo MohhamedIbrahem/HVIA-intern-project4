@@ -1,27 +1,32 @@
 # tests/test_dashboard_pages.py
 """
-Tests for P5-T02 (App 01 — Executive Command) & P5-T03 (App 02 — Pricing & Profit Lab).
+P5-T02..P5-T06: Tests for BI Pages 01-05.
 
 Uses `st.testing.v1.AppTest.from_file` backed by deterministic Phase 4 calculation
 engines (`compute_kpis_from_records`, `analyze_pricing_from_records`,
-`simulate_price_scenario_from_records`) and also checks schema guards, DB error
-boundaries (zero DSN leakage), zero-price SKU safety, empty windows, and slider
-recalculation.
+`simulate_price_scenario_from_records`, `analyze_rfm_from_records`,
+`analyze_retention_from_records`, `analyze_treasury_from_records`,
+`forecast_from_records`, `detect_anomalies_from_records`) and verifies schema guards,
+DB error boundaries (zero DSN leakage), filter/horizon recalculation, and Excel parity.
 """
 
 from __future__ import annotations
 
-from datetime import date
+import io
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import openpyxl
 import pytest
 import streamlit as st
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from streamlit.testing.v1 import AppTest
 
+from analytics.anomaly import AnomalyFilter, detect_anomalies_from_records
+from analytics.forecasting import ForecastFilter, forecast_from_records
 from analytics.kpis import KPIFilter, compute_kpis_from_records
 from analytics.pricing import (
     MARGIN_BAND_HIGH,
@@ -29,13 +34,29 @@ from analytics.pricing import (
     analyze_pricing_from_records,
     simulate_price_scenario_from_records,
 )
+from analytics.retention import RetentionFilter, analyze_retention_from_records
+from analytics.rfm import CustomerRFMFilter, analyze_rfm_from_records
+from analytics.treasury import TreasuryFilter, analyze_treasury_from_records
 from dashboard.components.data_loaders import (
     format_safe_db_error,
     load_filter_metadata_uncached,
 )
+from dashboard.components.exports import dataframes_to_excel_bytes
 from dashboard.components.page_helpers import (
+    build_anomaly_timeline_figure,
     build_band_comparison_figure,
+    build_cohort_retention_heatmap,
+    build_decomposition_figure,
+    build_forecast_fan_figure,
+    build_mismatch_breakdown_figure,
+    build_nba_bar_figure,
     build_pricing_scatter_figure,
+    build_rfm_scatter_figure,
+    build_rfm_treemap_figure,
+    build_treasury_branch_figure,
+    build_treasury_waterfall_figure,
+    filter_reconciliation_rows,
+    prepare_alerts_export_df,
 )
 from db.connection import DatabaseQueryError
 
@@ -389,3 +410,493 @@ class TestPricingProfitPage:
         scatter_fig = build_pricing_scatter_figure(rep)
         # SKU-001 has price=150, cost=60 -> 60.0% margin plotted above 40% reference
         assert float(scatter_fig.data[0].y[0]) == pytest.approx(60.0)
+
+
+# ---------------------------------------------------------------------------
+# P5-T04 (App 03 — Customer 360), P5-T05 (App 04 — Treasury), P5-T06 (App 05 — Forecast)
+# ---------------------------------------------------------------------------
+_SYNTHETIC_CUSTOMERS = [
+    {"customer_id": 1, "is_duplicate_suspect": False, "archived": False},
+    {"customer_id": 2, "is_duplicate_suspect": False, "archived": False},
+    {"customer_id": 3, "is_duplicate_suspect": False, "archived": False},
+    {"customer_id": 4, "is_duplicate_suspect": False, "archived": True},
+]
+
+_SYNTHETIC_CUST_INVOICES = [
+    {
+        "invoice_id": 201,
+        "customer_id": 1,
+        "branch_id": 1,
+        "is_valid_order": True,
+        "total": Decimal("1200.00"),
+        "cairo_date": date(2026, 1, 5),
+    },
+    {
+        "invoice_id": 202,
+        "customer_id": 1,
+        "branch_id": 1,
+        "is_valid_order": True,
+        "total": Decimal("1400.00"),
+        "cairo_date": date(2026, 2, 10),
+    },
+    {
+        "invoice_id": 203,
+        "customer_id": 2,
+        "branch_id": 2,
+        "is_valid_order": True,
+        "total": Decimal("550.00"),
+        "cairo_date": date(2026, 2, 11),
+    },
+    {
+        "invoice_id": 204,
+        "customer_id": 3,
+        "branch_id": 1,
+        "is_valid_order": True,
+        "total": Decimal("320.00"),
+        "cairo_date": date(2026, 1, 15),
+    },
+    {
+        "invoice_id": 205,
+        "customer_id": 4,
+        "branch_id": 1,
+        "is_valid_order": True,
+        "total": Decimal("250.00"),
+        "cairo_date": date(2026, 2, 1),
+    },
+]
+
+_SYNTHETIC_CUST_META = {
+    **_SYNTHETIC_META,
+    "min_date": date(2026, 1, 1),
+    "max_date": date(2026, 2, 20),
+}
+
+
+def _fake_analyze_rfm(**kwargs):
+    flt = CustomerRFMFilter(
+        date_from=kwargs.get("date_from"),
+        date_to=kwargs.get("date_to"),
+        as_of_date=kwargs.get("as_of_date"),
+        branch_ids=kwargs.get("branch_ids"),
+        include_cancelled=bool(kwargs.get("include_cancelled", False)),
+        include_archived=bool(kwargs.get("include_archived", False)),
+        n_clusters=int(kwargs.get("n_clusters", 4)),
+    )
+    return analyze_rfm_from_records(
+        customers=_SYNTHETIC_CUSTOMERS,
+        invoices=_SYNTHETIC_CUST_INVOICES,
+        rfm_filter=flt,
+    )
+
+
+def _fake_analyze_retention(**kwargs):
+    flt = RetentionFilter(
+        date_from=kwargs.get("date_from"),
+        date_to=kwargs.get("date_to"),
+        as_of_date=kwargs.get("as_of_date"),
+        branch_ids=kwargs.get("branch_ids"),
+        include_cancelled=bool(kwargs.get("include_cancelled", False)),
+        include_archived=bool(kwargs.get("include_archived", False)),
+    )
+    return analyze_retention_from_records(
+        customers=_SYNTHETIC_CUSTOMERS,
+        invoices=_SYNTHETIC_CUST_INVOICES,
+        retention_filter=flt,
+    )
+
+
+class TestCustomer360Page:
+    """AppTest coverage for P5-T04 (`dashboard/pages/3_customer_360.py`)."""
+
+    def test_customer_360(self):
+        page_path = str(
+            Path(__file__).resolve().parents[1] / "dashboard" / "pages" / "3_customer_360.py"
+        )
+        st.cache_data.clear()
+        with (
+            patch("dashboard.components.data_loaders.load_filter_metadata_uncached", return_value=_SYNTHETIC_CUST_META),
+            patch("dashboard.components.data_loaders.analyze_rfm", side_effect=_fake_analyze_rfm),
+            patch("dashboard.components.data_loaders.analyze_retention", side_effect=_fake_analyze_retention),
+        ):
+            at = AppTest.from_file(page_path, default_timeout=20).run()
+            assert not at.exception
+            # Archived customer #4 excluded by default -> 3 scored customers
+            assert at.metric[0].value == "3"
+            # Repeat rate = 1/3 = 33.33%
+            assert at.metric[1].value == "33.33%"
+            # Non-PII customer drill-down selectbox emits Customer #<id>
+            cust_sb = next(sb for sb in at.selectbox if sb.key == "cust360_drill_select")
+            assert all(str(opt).startswith("Customer #") for opt in cust_sb.options)
+            assert any("Next Best Action" in (inf.title or "") for inf in at.info)
+
+            # Switch cohort heatmap granularity to Weekly cleanly
+            gran_ctrl = next(c for c in at.segmented_control if c.key == "cust360_cohort_granularity")
+            gran_ctrl.set_value("Weekly").run()
+            assert not at.exception
+
+            # Toggle archived customers -> 4 scored customers
+            arch_toggle = next(t for t in at.sidebar.toggle if t.key == "cust360_include_archived")
+            arch_toggle.set_value(True).run()
+            assert not at.exception
+            assert at.metric[0].value == "4"
+
+            # Filter segment pills dynamically narrows the customer table without crashing
+            ret_rep = _fake_analyze_retention(include_archived=True)
+            available_segs = list(dict.fromkeys(ret_rep.customer_retention_df()["rfm_segment"].tolist()))
+            seg_pills = next(w for w in at.get("pills") if w.key == "cust360_segments")
+            seg_pills.set_value([available_segs[0]]).run()
+            assert not at.exception
+            assert len(at.dataframe[0].value) >= 1
+
+        # DB failure emits sanitized banner without DSN secrets
+        st.cache_data.clear()
+        with patch(
+            "dashboard.components.data_loaders.load_filter_metadata_uncached",
+            side_effect=DatabaseQueryError("postgresql://u:secret@localhost:5433/db failed"),
+        ):
+            at_err = AppTest.from_file(page_path, default_timeout=15).run()
+            assert not at_err.exception
+            assert len(at_err.error) == 1
+            assert "secret" not in at_err.error[0].value
+
+    def test_customer_360_figure_builders(self):
+        rfm_rep = _fake_analyze_rfm()
+        ret_rep = _fake_analyze_retention()
+        assert len(build_rfm_treemap_figure(rfm_rep).data) == 1
+        assert len(build_rfm_scatter_figure(rfm_rep.customers_df()).data) >= 1
+        assert len(build_cohort_retention_heatmap(ret_rep, granularity="monthly").data) == 1
+        assert len(build_cohort_retention_heatmap(ret_rep, granularity="weekly").data) == 1
+        nba_fig = build_nba_bar_figure(ret_rep)
+        assert len(nba_fig.data) == 1
+        assert sum(float(v) for v in nba_fig.data[0].x) > 0
+
+
+_SYNTHETIC_TREASURY_INVOICES = [
+    {
+        "invoice_id": 301,
+        "branch_id": 1,
+        "is_valid_order": True,
+        "total": Decimal("1000.00"),
+        "paid_amount": Decimal("1000.00"),
+        "remaining_amount": Decimal("0.00"),
+        "cairo_date": date(2026, 2, 1),
+    },
+    {
+        "invoice_id": 302,
+        "branch_id": 2,
+        "is_valid_order": True,
+        "total": Decimal("500.00"),
+        "paid_amount": Decimal("500.00"),
+        "remaining_amount": Decimal("0.00"),
+        "cairo_date": date(2026, 2, 3),
+    },
+]
+
+_SYNTHETIC_TREASURY_PAYMENTS = [
+    {
+        "payment_id": 11,
+        "invoice_id": 301,
+        "branch_id": 1,
+        "amount": Decimal("1000.00"),
+        "method": "cash",
+        "has_proof": True,
+        "cairo_date": date(2026, 2, 1),
+    },
+    {
+        "payment_id": 12,
+        "invoice_id": 302,
+        "branch_id": 2,
+        "amount": Decimal("350.00"),  # 150.00 invoice_payment_mismatch + missing proof
+        "method": "card",
+        "has_proof": False,
+        "cairo_date": date(2026, 2, 3),
+    },
+]
+
+_SYNTHETIC_TREASURY_MOVEMENTS = [
+    {
+        "movement_id": 1,
+        "source_table": "treasury_additions",
+        "source_pk": 1,
+        "branch_id": 1,
+        "amount": Decimal("500.00"),
+        "method": "cash",
+        "direction": "IN",
+        "cairo_date": date(2026, 2, 1),
+    },
+    {
+        "movement_id": 2,
+        "source_table": "payments",
+        "source_pk": 11,
+        "invoice_id": 301,
+        "branch_id": 1,
+        "amount": Decimal("1000.00"),
+        "method": "cash",
+        "direction": "IN",
+        "cairo_date": date(2026, 2, 1),
+    },
+    {
+        "movement_id": 3,
+        "source_table": "payments",
+        "source_pk": 12,
+        "invoice_id": 302,
+        "branch_id": 2,
+        "amount": Decimal("350.00"),
+        "method": "card",
+        "direction": "IN",
+        "cairo_date": date(2026, 2, 3),
+    },
+    {
+        "movement_id": 4,
+        "source_table": "partner_transactions",
+        "source_pk": 1,
+        "branch_id": 1,
+        "amount": Decimal("400.00"),
+        "method": "bank",
+        "transaction_type": "deposit",
+        "direction": "IN",
+        "cairo_date": date(2026, 2, 4),
+    },
+    {
+        "movement_id": 5,
+        "source_table": "partner_transactions",
+        "source_pk": 2,
+        "branch_id": 1,
+        "amount": Decimal("100.00"),
+        "method": "bank",
+        "transaction_type": "withdrawal",
+        "direction": "OUT",
+        "cairo_date": date(2026, 2, 5),
+    },
+    {
+        "movement_id": 6,
+        "source_table": "expenses",
+        "source_pk": 1,
+        "branch_id": 2,
+        "amount": Decimal("200.00"),
+        "method": "cash",
+        "direction": "OUT",
+        "cairo_date": date(2026, 2, 6),
+    },
+    {
+        "movement_id": 7,
+        "source_table": "supplier_payments",
+        "source_pk": 1,
+        "branch_id": 1,
+        "amount": Decimal("150.00"),
+        "method": "cash",
+        "direction": "OUT",
+        "cairo_date": date(2026, 2, 7),
+    },
+]
+
+
+def _fake_analyze_treasury(**kwargs):
+    flt = TreasuryFilter(
+        date_from=kwargs.get("date_from"),
+        date_to=kwargs.get("date_to"),
+        branch_ids=kwargs.get("branch_ids"),
+        methods=kwargs.get("methods"),
+        include_cancelled=bool(kwargs.get("include_cancelled", False)),
+    )
+    return analyze_treasury_from_records(
+        branches=_SYNTHETIC_BRANCHES,
+        invoices=_SYNTHETIC_TREASURY_INVOICES,
+        payments=_SYNTHETIC_TREASURY_PAYMENTS,
+        movements=_SYNTHETIC_TREASURY_MOVEMENTS,
+        reconciliation_payments=_SYNTHETIC_TREASURY_PAYMENTS,
+        treasury_filter=flt,
+    )
+
+
+class TestTreasuryReconPage:
+    """AppTest coverage for P5-T05 (`dashboard/pages/4_treasury_recon.py`)."""
+
+    def test_treasury_recon(self):
+        page_path = str(
+            Path(__file__).resolve().parents[1] / "dashboard" / "pages" / "4_treasury_recon.py"
+        )
+        st.cache_data.clear()
+        with (
+            patch("dashboard.components.data_loaders.load_filter_metadata_uncached", return_value=_SYNTHETIC_META),
+            patch("dashboard.components.data_loaders.analyze_treasury", side_effect=_fake_analyze_treasury),
+        ):
+            at = AppTest.from_file(page_path, default_timeout=20).run()
+            assert not at.exception
+            # Explicit training-dataset alteration notice displayed
+            assert any("Training-Dataset" in (inf.title or "") for inf in at.info)
+            # Net Cash = 500 + 1350 + (400 - 100) - 0 - 200 - 150 = 1,800.00 EGP
+            assert at.metric[0].value == "1,800.00 EGP"
+            # 1 mismatched invoice (#302: payment mismatch + missing proof)
+            assert at.metric[3].value == "1"
+
+            # Filter reconciliation drill-down table to discrepancy category only
+            cat_pills = next(w for w in at.get("pills") if w.key == "treasury_recon_categories")
+            cat_pills.set_value(["invoice_payment_mismatch"]).run()
+            assert not at.exception
+            filtered_df = at.dataframe[-1].value
+            assert len(filtered_df) == 1
+            assert int(filtered_df.iloc[0]["invoice_id"]) == 302
+
+            # Empty category slice handles empty state gracefully
+            cat_pills.set_value(["orphan_refund"]).run()
+            assert not at.exception
+            assert any("No matching audit rows" in (inf.title or "") for inf in at.info)
+
+    def test_treasury_excel_totals_match_engine(self):
+        rep = _fake_analyze_treasury()
+        assert len(build_treasury_waterfall_figure(rep.accounting_summary).data) == 1
+        assert len(build_treasury_branch_figure(rep).data) == 1
+        mismatch_fig = build_mismatch_breakdown_figure(rep)
+        assert len(mismatch_fig.data) == 1
+        assert mismatch_fig.data[0].type == "bar"
+        assert sum(float(v) for v in mismatch_fig.data[0].x) == pytest.approx(1.0)
+        assert mismatch_fig.data[0].marker.color == "#DC2626"
+        filtered = filter_reconciliation_rows(rep.reconciliation_report_df(), ["invoice_payment_mismatch"])
+        assert len(filtered) == 1
+
+        xlsx_bytes = dataframes_to_excel_bytes(
+            {
+                "Accounting_Summary": rep.accounting_summary_df(),
+                "Reconciliation_All": rep.reconciliation_report_df(),
+            }
+        )
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+        ws = wb["Accounting_Summary"]
+        headers = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
+        row_vals = {h: ws.cell(2, i + 1).value for i, h in enumerate(headers)}
+        assert float(row_vals["net_cash"]) == pytest.approx(float(rep.accounting_summary.net_cash))
+        assert float(row_vals["partner_net_total"]) == pytest.approx(300.0)
+
+
+def _build_synthetic_forecast_series():
+    start = date(2026, 1, 1)
+    cal_dates = [{"calendar_date": start + timedelta(days=i)} for i in range(21)]
+    invoices = []
+    for i in range(21):
+        d = start + timedelta(days=i)
+        amt = Decimal("15000.00") if i == 15 else Decimal(str(400 + (i % 7) * 50))
+        invoices.append(
+            {
+                "invoice_id": 500 + i,
+                "branch_id": 1 if i % 2 == 0 else 2,
+                "is_valid_order": True,
+                "total": amt,
+                "discount_amount": Decimal("0.00"),
+                "cairo_date": d,
+            }
+        )
+    return cal_dates, invoices
+
+
+_SYNTHETIC_FC_DATES, _SYNTHETIC_FC_INVOICES = _build_synthetic_forecast_series()
+_SYNTHETIC_FC_META = {
+    **_SYNTHETIC_META,
+    "min_date": date(2026, 1, 1),
+    "max_date": date(2026, 1, 21),
+}
+
+
+def _fake_generate_forecast(**kwargs):
+    flt = ForecastFilter(
+        date_from=kwargs.get("date_from"),
+        date_to=kwargs.get("date_to"),
+        branch_ids=kwargs.get("branch_ids"),
+        metric=kwargs.get("metric", "net_sales"),
+        horizon_days=int(kwargs.get("horizon_days", 7)),
+        include_cancelled=bool(kwargs.get("include_cancelled", False)),
+        clamp_non_negative=bool(kwargs.get("clamp_non_negative", True)),
+    )
+    return forecast_from_records(
+        invoices=_SYNTHETIC_FC_INVOICES,
+        calendar_dates=_SYNTHETIC_FC_DATES,
+        forecast_filter=flt,
+    )
+
+
+def _fake_detect_anomalies(**kwargs):
+    flt = AnomalyFilter(
+        date_from=kwargs.get("date_from"),
+        date_to=kwargs.get("date_to"),
+        branch_ids=kwargs.get("branch_ids"),
+        metric=kwargs.get("metric", "net_sales"),
+        z_threshold=float(kwargs.get("z_threshold", 3.0)),
+        include_cancelled=bool(kwargs.get("include_cancelled", False)),
+    )
+    return detect_anomalies_from_records(
+        invoices=_SYNTHETIC_FC_INVOICES,
+        calendar_dates=_SYNTHETIC_FC_DATES,
+        anomaly_filter=flt,
+    )
+
+
+class TestForecastingPage:
+    """AppTest coverage for P5-T06 (`dashboard/pages/5_forecasting.py`)."""
+
+    def test_forecasting(self):
+        page_path = str(
+            Path(__file__).resolve().parents[1] / "dashboard" / "pages" / "5_forecasting.py"
+        )
+        st.cache_data.clear()
+        with (
+            patch("dashboard.components.data_loaders.load_filter_metadata_uncached", return_value=_SYNTHETIC_FC_META),
+            patch("dashboard.components.data_loaders.generate_forecast", side_effect=_fake_generate_forecast),
+            patch("dashboard.components.data_loaders.detect_anomalies", side_effect=_fake_detect_anomalies),
+        ):
+            at = AppTest.from_file(page_path, default_timeout=25).run()
+            assert not at.exception
+            # < 90-day trust warning banner prominently displayed
+            assert any("90-Day" in (w.title or "") for w in at.warning)
+            assert at.metric[1].value == "21"
+            assert "7d Forecast Total" in at.metric[2].label
+            # Spike day (15000 EGP) + outlier invoice triggers >= 1 alert
+            assert int(at.metric[3].value) >= 1
+
+            # Horizon slider switch from 7 -> 14 updates forecast output rows & KPI label
+            horizon_slider = next(s for s in at.sidebar.slider if s.key == "fc_horizon_days")
+            horizon_slider.set_value(14).run()
+            assert not at.exception
+            assert "14d Forecast Total" in at.metric[2].label
+
+            # Decomposition tabs (Trend -> Seasonal -> Residual) switch cleanly
+            decomp_ctrl = next(c for c in at.segmented_control if c.key == "fc_decomp_component")
+            decomp_ctrl.set_value("Seasonal").run()
+            decomp_ctrl.set_value("Residual").run()
+            assert not at.exception
+
+            # Metric selector switch to order_count updates forecast units cleanly
+            metric_sb = next(sb for sb in at.sidebar.selectbox if sb.key == "fc_metric_choice")
+            metric_sb.set_value("order_count").run()
+            assert not at.exception
+            assert "EGP" not in at.metric[2].value
+
+        # DB failure emits sanitized banner without leaking DSN
+        st.cache_data.clear()
+        with patch(
+            "dashboard.components.data_loaders.load_filter_metadata_uncached",
+            side_effect=DatabaseQueryError("postgresql://u:secret@localhost:5433/db failed"),
+        ):
+            at_err = AppTest.from_file(page_path, default_timeout=15).run()
+            assert not at_err.exception
+            assert len(at_err.error) == 1
+            assert "secret" not in at_err.error[0].value
+
+    def test_forecast_and_anomaly_figures(self):
+        fc_rep = _fake_generate_forecast(horizon_days=7)
+        anom_rep = _fake_detect_anomalies()
+        fan_fig = build_forecast_fan_figure(fc_rep, anom_rep)
+        trace_names = {tr.name for tr in fan_fig.data}
+        assert "Observed Actual" in trace_names
+        assert "Forecast (yhat)" in trace_names
+        assert "95% Prediction Interval" in trace_names
+        assert len(build_decomposition_figure(fc_rep, component="trend").data) == 1
+        assert len(build_decomposition_figure(fc_rep, component="seasonal").data) == 1
+        assert len(build_decomposition_figure(fc_rep, component="residual").data) == 1
+        assert build_anomaly_timeline_figure(anom_rep) is not None
+
+        alerts_export_df = prepare_alerts_export_df(anom_rep.alerts_df())
+        assert not alerts_export_df.empty
+        xlsx_bytes = dataframes_to_excel_bytes({"Daily_Anomalies": alerts_export_df})
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+        ws = wb["Daily_Anomalies"]
+        assert ws.max_row >= 2

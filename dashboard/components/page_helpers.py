@@ -1,6 +1,6 @@
 # dashboard/components/page_helpers.py
 """
-P5-T02 / P5-T03: Pure chart, KPI card, and table helpers for Executive & Pricing BI pages.
+P5-T02..P5-T06: Pure chart, KPI card, and table helpers for BI dashboard pages.
 
 Separating presentation transformations from top-level Streamlit page scripts keeps
 page files concise and enables deterministic unit verification alongside `AppTest`.
@@ -8,12 +8,15 @@ page files concise and enables deterministic unit verification alongside `AppTes
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
+from analytics.anomaly import AnomalyReport
+from analytics.forecasting import ForecastReport
 from analytics.kpis import ExecutiveDashboardSummary
 from analytics.pricing import (
     MARGIN_BAND_HIGH,
@@ -23,6 +26,9 @@ from analytics.pricing import (
     PriceScenarioReport,
     PricingAnalysisReport,
 )
+from analytics.retention import RetentionAnalysisReport
+from analytics.rfm import RFM_SEGMENT_ORDER, RFMAnalysisReport
+from analytics.treasury import AccountingSummary, TreasuryReconciliationReport
 from dashboard.components.arabic import format_delta, format_egp
 from dashboard.components.cards import KPICardSpec
 from dashboard.components.charts import (
@@ -30,8 +36,10 @@ from dashboard.components.charts import (
     BI_COLORS,
     apply_bi_layout,
     build_bar_chart,
+    build_heatmap_chart,
     build_line_chart,
     build_pie_chart,
+    build_waterfall_chart,
     make_empty_figure,
 )
 
@@ -447,3 +455,551 @@ def build_scenario_comparison_figure(scenario: PriceScenarioReport) -> go.Figure
         y_title="Amount (EGP)",
         show_legend=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# App 03 — Customer 360 & Retention Helpers (P5-T04)
+# ---------------------------------------------------------------------------
+_SEGMENT_COLORS: dict[str, str] = {
+    "Champions": BI_COLORS["success"],
+    "Loyal": BI_COLORS["primary"],
+    "Potential Loyalist": BI_COLORS["violet"],
+    "New Customers": BI_COLORS["info"],
+    "At Risk": BI_COLORS["warning"],
+    "Hibernating": BI_COLORS["danger"],
+}
+
+
+def build_customer_kpi_cards(
+    rfm: RFMAnalysisReport,
+    retention: RetentionAnalysisReport,
+) -> list[KPICardSpec]:
+    """Build KPI cards summarizing RFM coverage, repeat rate, cadence, and KMeans clusters."""
+    cadence_val = (
+        f"{retention.avg_inter_purchase_days:.1f} d"
+        if retention.avg_inter_purchase_days is not None
+        else "—"
+    )
+    cadence_delta = (
+        f"Median {retention.median_inter_purchase_days:.1f} d"
+        if retention.median_inter_purchase_days is not None
+        else "Single-purchase cohort"
+    )
+    sil_delta = (
+        f"Silhouette {rfm.silhouette_score:.2f}"
+        if rfm.silhouette_score is not None
+        else (rfm.kmeans_note[:40] if rfm.kmeans_note else "Rule-based")
+    )
+    return [
+        KPICardSpec(
+            label="Scored Customers",
+            ar_label="العملاء المصنفون",
+            value=rfm.scored_customer_count,
+            format_kind="count",
+            delta=f"{rfm.total_catalog_customers} catalog",
+            delta_color="off",
+        ),
+        KPICardSpec(
+            label="Repeat Purchase Rate",
+            ar_label="معدل تكرار الشراء",
+            value=retention.repeat_purchase_rate_pct,
+            format_kind="pct",
+            delta=f"{retention.repeat_customer_count} repeat",
+            delta_color="normal",
+        ),
+        KPICardSpec(
+            label="Avg Purchase Cadence",
+            ar_label="متوسط دورة الشراء",
+            value=cadence_val,
+            format_kind="raw",
+            delta=cadence_delta,
+            delta_color="off",
+        ),
+        KPICardSpec(
+            label="KMeans Clusters",
+            ar_label="تجمعات العملاء",
+            value=rfm.kmeans_k if rfm.kmeans_k is not None else "—",
+            format_kind="count" if rfm.kmeans_k is not None else "raw",
+            delta=sil_delta,
+            delta_color="off",
+        ),
+    ]
+
+
+def build_rfm_treemap_figure(rfm: RFMAnalysisReport) -> go.Figure:
+    """Build an RFM segment treemap weighted by customer count and colored by revenue."""
+    df = rfm.segment_summary_df()
+    if df.empty or float(df["customer_count"].sum()) <= 0:
+        return make_empty_figure(
+            title="RFM Segment Share · توزيع شرائح العملاء",
+            message="No scored customers in selected window · لا يوجد عملاء",
+        )
+    plot_df = df[df["customer_count"] > 0].copy()
+    plot_df["total_monetary"] = pd.to_numeric(plot_df["total_monetary"], errors="coerce").fillna(0.0)
+    fig = px.treemap(
+        plot_df,
+        path=["segment"],
+        values="customer_count",
+        color="segment",
+        color_discrete_map=_SEGMENT_COLORS,
+        hover_data={
+            "share_pct": ":.1f",
+            "revenue_share_pct": ":.1f",
+            "total_monetary": ":,.2f",
+            "avg_recency_days": ":.1f",
+            "avg_frequency": ":.1f",
+        },
+    )
+    fig.update_traces(textinfo="label+value+percent root")
+    return apply_bi_layout(
+        fig,
+        title="RFM Segment Treemap · خريطة شرائح العملاء",
+        height=400,
+        show_legend=False,
+    )
+
+
+def build_rfm_scatter_figure(customers_df: pd.DataFrame) -> go.Figure:
+    """Plot Recency vs Monetary scatter colored by RFM segment with non-PII IDs."""
+    if customers_df is None or customers_df.empty:
+        return make_empty_figure(
+            title="Recency vs Monetary Distribution · حداثة وإنفاق العملاء",
+            message="No customer RFM points to plot · لا توجد نقاط عملاء",
+        )
+    plot_df = customers_df.copy()
+    plot_df["monetary"] = pd.to_numeric(plot_df["monetary"], errors="coerce").fillna(0.0)
+    plot_df["frequency"] = pd.to_numeric(plot_df["frequency"], errors="coerce").fillna(1.0)
+    plot_df["recency_days"] = pd.to_numeric(plot_df["recency_days"], errors="coerce").fillna(0.0)
+    fig = px.scatter(
+        plot_df,
+        x="recency_days",
+        y="monetary",
+        size="frequency",
+        color="segment",
+        category_orders={"segment": list(RFM_SEGMENT_ORDER)},
+        color_discrete_map=_SEGMENT_COLORS,
+        hover_data=["customer_label", "rfm_code", "frequency", "kmeans_cluster"],
+    )
+    return apply_bi_layout(
+        fig,
+        title="Recency vs Monetary Spend · الحداثة مقابل الإنفاق",
+        x_title="Recency (Days Since Last Purchase)",
+        y_title="Total Spend (EGP)",
+        height=400,
+        show_legend=True,
+    )
+
+
+def build_cohort_retention_heatmap(
+    retention: RetentionAnalysisReport,
+    granularity: Literal["monthly", "weekly"] = "monthly",
+) -> go.Figure:
+    """Build monthly or weekly cohort retention percentage heatmap."""
+    matrix_df = (
+        retention.monthly_cohort_retention_df()
+        if granularity == "monthly"
+        else retention.weekly_cohort_retention_df()
+    )
+    label_ar = "الشهرية" if granularity == "monthly" else "الأسبوعية"
+    title = f"{granularity.title()} Cohort Retention (%) · مصفوفة الاحتفاظ {label_ar}"
+    if matrix_df.empty:
+        return make_empty_figure(
+            title=title,
+            message="No acquisition cohorts available · لا توجد مجموعات احتفاظ",
+        )
+
+    period_cols = [c for c in matrix_df.columns if c.startswith("period_")]
+    if not period_cols:
+        return make_empty_figure(title=title)
+
+    reset_df = matrix_df[period_cols].reset_index()
+    melted = reset_df.melt(
+        id_vars=["cohort_label"],
+        value_vars=period_cols,
+        var_name="period",
+        value_name="retention_pct",
+    ).dropna(subset=["retention_pct"])
+    if melted.empty:
+        return make_empty_figure(title=title)
+
+    melted["period"] = melted["period"].str.replace("period_", "P", regex=False)
+    return build_heatmap_chart(
+        melted,
+        x="period",
+        y="cohort_label",
+        z="retention_pct",
+        title=title,
+        x_title="Period Offset",
+        y_title="Acquisition Cohort",
+        zmin=0.0,
+        zmax=100.0,
+        text_fmt=".1f",
+        height=420,
+    )
+
+
+def build_nba_bar_figure(retention: RetentionAnalysisReport) -> go.Figure:
+    """Build horizontal bar chart of recommended Next Best Actions across customers."""
+    df = retention.next_best_action_summary_df()
+    return build_bar_chart(
+        df,
+        x="customer_count",
+        y="next_best_action",
+        title="Next Best Action Queue · الإجراء المقترح التالي",
+        x_title="Customers",
+        y_title="Recommended Action",
+        orientation="h",
+        height=340,
+        empty_message="No customer actions generated · لا توجد توصيات",
+    )
+
+
+# ---------------------------------------------------------------------------
+# App 04 — Treasury Reconciliation Helpers (P5-T05)
+# ---------------------------------------------------------------------------
+def build_treasury_kpi_cards(report: TreasuryReconciliationReport) -> list[KPICardSpec]:
+    """Build 4 KPI cards matching `AccountingSummary` and reconciliation variance totals."""
+    s = report.accounting_summary
+    return [
+        KPICardSpec(
+            label="Net Cash Flow",
+            ar_label="صافي التدفق النقدي",
+            value=s.net_cash,
+            format_kind="egp",
+            delta=f"{s.movement_count} movements",
+            delta_color="off",
+        ),
+        KPICardSpec(
+            label="Total Inflows",
+            ar_label="إجمالي التدفقات الداخلة",
+            value=s.total_inflows,
+            format_kind="egp",
+            delta=f"Pay {format_egp(s.payments_total, compact=True)}",
+            delta_color="off",
+        ),
+        KPICardSpec(
+            label="Total Outflows",
+            ar_label="إجمالي التدفقات الخارجة",
+            value=s.total_outflows,
+            format_kind="egp",
+            delta=f"Partner Net {format_egp(s.partner_net_total, compact=True)}",
+            delta_color="off",
+        ),
+        KPICardSpec(
+            label="Discrepancies",
+            ar_label="فروقات المطابقة",
+            value=report.total_mismatch_count,
+            format_kind="count",
+            delta=f"Abs Var: {format_egp(report.total_abs_variance)}",
+            delta_color="inverse" if report.total_mismatch_count > 0 else "off",
+        ),
+    ]
+
+
+def build_treasury_waterfall_figure(summary: AccountingSummary) -> go.Figure:
+    """Build accounting bridge waterfall matching `treasury.py` Net Cash equation."""
+    if summary.movement_count == 0 and summary.net_cash == 0:
+        return make_empty_figure(
+            title="Cash Flow Bridge · جسر التدفقات النقدية",
+            message="No treasury movements in selected window · لا توجد حركات خزينة",
+        )
+    labels = [
+        "Treasury Additions",
+        "Customer Payments",
+        "Partner Net",
+        "Customer Refunds",
+        "Operating Expenses",
+        "Supplier Payments",
+        "Net Cash Flow",
+    ]
+    values = [
+        float(summary.treasury_additions_total),
+        float(summary.payments_total),
+        float(summary.partner_net_total),
+        -float(summary.refunds_total),
+        -float(summary.expenses_total),
+        -float(summary.supplier_payments_total),
+        float(summary.net_cash),
+    ]
+    measures: list[Literal["relative", "total", "absolute"]] = [
+        "relative",
+        "relative",
+        "relative",
+        "relative",
+        "relative",
+        "relative",
+        "total",
+    ]
+    return build_waterfall_chart(
+        labels,
+        values,
+        measures,
+        title="Net Cash Flow Waterfall · تحليل صافي الخزينة",
+        y_title="EGP",
+        height=400,
+    )
+
+
+def build_treasury_branch_figure(report: TreasuryReconciliationReport) -> go.Figure:
+    """Build net cash contribution bar chart by branch."""
+    df = report.branch_summary_df()
+    if not df.empty:
+        df = df.copy()
+        df["net_cash"] = pd.to_numeric(df["net_cash"], errors="coerce").fillna(0.0)
+    return build_bar_chart(
+        df,
+        x="branch_name",
+        y="net_cash",
+        title="Net Cash by Branch · صافي النقدية حسب الفرع",
+        x_title="Branch",
+        y_title="Net Cash (EGP)",
+        height=380,
+        empty_message="No branch cash breakdown · لا توجد حركات للفروع",
+    )
+
+
+def build_mismatch_breakdown_figure(report: TreasuryReconciliationReport) -> go.Figure:
+    """Build bar chart of discrepancy counts excluding matched rows."""
+    rows = [
+        {"category": cat, "count": cnt}
+        for cat, cnt in sorted(report.mismatch_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if cat != "matched" and cnt > 0
+    ]
+    if not rows:
+        return make_empty_figure(
+            title="Discrepancy Categories · تصنيف الفروقات",
+            message="Zero discrepancies detected in scope · جميع الفواتير مطابقة",
+        )
+    fig = build_bar_chart(
+        pd.DataFrame(rows),
+        x="count",
+        y="category",
+        title="Reconciliation Discrepancies by Category · الفروقات حسب التصنيف",
+        x_title="Count",
+        y_title="Discrepancy Category",
+        orientation="h",
+        height=340,
+    )
+    fig.update_traces(marker_color=BI_COLORS["danger"])
+    return fig
+
+
+def filter_reconciliation_rows(
+    df: pd.DataFrame | None,
+    categories: Sequence[str] | None = None,
+) -> pd.DataFrame:
+    """Filter reconciliation records by selected mismatch category labels."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=list(df.columns) if df is not None else [])
+    if not categories:
+        return df.copy()
+    allowed = {str(c).strip() for c in categories if str(c).strip()}
+    if not allowed:
+        return df.copy()
+    return df[df["category"].astype(str).isin(allowed)].copy()
+
+
+# ---------------------------------------------------------------------------
+# App 05 — Forecasting & Anomaly Engine Helpers (P5-T06)
+# ---------------------------------------------------------------------------
+def build_forecast_kpi_cards(
+    forecast_report: ForecastReport,
+    anomaly_report: AnomalyReport,
+) -> list[KPICardSpec]:
+    """Build 4 KPI cards for model selection, history window, horizon total, and anomaly alerts."""
+    horizon_sum = sum(p.yhat for p in forecast_report.forecast)
+    is_count_metric = forecast_report.filters.metric == "order_count"
+    total_alerts = len(anomaly_report.alerts) + len(anomaly_report.entity_alerts)
+    return [
+        KPICardSpec(
+            label="Selected Forecast Model",
+            ar_label="نموذج التنبؤ المختار",
+            value=forecast_report.selected_model.replace("_", " ").title(),
+            format_kind="raw",
+            delta=f"Trust: {forecast_report.trust_level.upper()}",
+            delta_color="normal" if forecast_report.trust_level == "high" else "off",
+        ),
+        KPICardSpec(
+            label="History Window",
+            ar_label="أيام السجل التاريخي",
+            value=forecast_report.history_days,
+            format_kind="count",
+            delta="Baseline fallback" if forecast_report.fallback_used else "Walk-forward CV",
+            delta_color="off",
+        ),
+        KPICardSpec(
+            label=f"{len(forecast_report.forecast)}d Forecast Total",
+            ar_label="إجمالي التنبؤ",
+            value=round(horizon_sum) if is_count_metric else horizon_sum,
+            format_kind="count" if is_count_metric else "egp",
+            delta=forecast_report.filters.metric.replace("_", " "),
+            delta_color="off",
+        ),
+        KPICardSpec(
+            label="Anomaly Alerts",
+            ar_label="تنبيهات الشذوذ",
+            value=total_alerts,
+            format_kind="count",
+            delta=f"{len(anomaly_report.alerts)} daily · {len(anomaly_report.entity_alerts)} invoice",
+            delta_color="inverse" if total_alerts > 0 else "off",
+        ),
+    ]
+
+
+def build_forecast_fan_figure(
+    forecast_report: ForecastReport,
+    anomaly_report: AnomalyReport | None = None,
+) -> go.Figure:
+    """Build combined historical actuals, out-of-sample forecast + 95% PI band, and anomaly overlay."""
+    decomp_df = forecast_report.decomposition_df()
+    fc_df = forecast_report.forecast_df()
+    if decomp_df.empty and fc_df.empty:
+        return make_empty_figure(
+            title="Historical & Forecast Trajectory · المسار التاريخي والتنبؤ",
+            message="Insufficient daily series records · لا توجد بيانات يومية كافية",
+        )
+
+    fig = go.Figure()
+    if not decomp_df.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=decomp_df["point_date"],
+                y=decomp_df["observed"],
+                mode="lines",
+                name="Observed Actual",
+                line={"color": BI_COLORS["primary"], "width": 2.2},
+            )
+        )
+
+    if not fc_df.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=fc_df["forecast_date"],
+                y=fc_df["upper_95"],
+                mode="lines",
+                line={"width": 0},
+                showlegend=False,
+                hoverinfo="skip",
+                name="Upper 95% PI",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=fc_df["forecast_date"],
+                y=fc_df["lower_95"],
+                mode="lines",
+                line={"width": 0},
+                fill="tonexty",
+                fillcolor="rgba(79, 70, 229, 0.16)",
+                name="95% Prediction Interval",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=fc_df["forecast_date"],
+                y=fc_df["yhat"],
+                mode="lines+markers",
+                name="Forecast (yhat)",
+                line={"color": BI_COLORS["violet"], "width": 2.5, "dash": "dash"},
+            )
+        )
+
+    if anomaly_report is not None and anomaly_report.alerts:
+        alerts_df = anomaly_report.alerts_df()
+        fig.add_trace(
+            go.Scatter(
+                x=alerts_df["alert_date"],
+                y=alerts_df["observed"],
+                mode="markers",
+                name="Anomaly Alert",
+                marker={
+                    "color": BI_COLORS["danger"],
+                    "size": 10,
+                    "symbol": "diamond",
+                    "line": {"color": "#FFFFFF", "width": 1.2},
+                },
+                text=alerts_df["explanation"],
+                hovertemplate="%{x}<br>Observed: %{y:,.2f}<br>%{text}<extra></extra>",
+            )
+        )
+
+    metric_label = forecast_report.filters.metric.replace("_", " ").title()
+    return apply_bi_layout(
+        fig,
+        title=f"{metric_label}: History, Forecast & 95% PI · التنبؤ والانحرافات",
+        x_title="Date",
+        y_title=metric_label,
+        height=430,
+        show_legend=True,
+    )
+
+
+def build_decomposition_figure(
+    forecast_report: ForecastReport,
+    component: Literal["trend", "seasonal", "residual"] = "trend",
+) -> go.Figure:
+    """Build additive time-series decomposition chart for the selected component."""
+    df = forecast_report.decomposition_df()
+    titles = {
+        "trend": "Additive Trend Component · الاتجاه العام",
+        "seasonal": "Additive Weekly Seasonality · الموسمية الأسبوعية",
+        "residual": "Decomposition Residuals · البواقي العشوائية",
+    }
+    return build_line_chart(
+        df,
+        x="point_date",
+        y=[component],
+        title=titles[component],
+        x_title="Date",
+        y_title=component.title(),
+        height=340,
+        empty_message="No decomposition points available · لا توجد نقاط تحليل",
+    )
+
+
+def build_anomaly_timeline_figure(anomaly_report: AnomalyReport) -> go.Figure:
+    """Build Z-score magnitude bar chart colored by anomaly severity."""
+    df = anomaly_report.alerts_df()
+    if df.empty:
+        return make_empty_figure(
+            title="Time-Series Anomaly Timeline · الجدول الزمني للشذوذ",
+            message="No daily anomalies detected at current threshold · لا توجد تنبيهات يومية",
+        )
+    plot_df = df.copy()
+    plot_df["abs_z"] = pd.to_numeric(plot_df["z_score"], errors="coerce").abs().fillna(0.0)
+    severity_colors = {
+        "critical": BI_COLORS["danger"],
+        "high": BI_COLORS["warning"],
+        "medium": BI_COLORS["violet"],
+        "low": BI_COLORS["primary"],
+    }
+    fig = px.bar(
+        plot_df,
+        x="alert_date",
+        y="abs_z",
+        color="severity",
+        color_discrete_map=severity_colors,
+        hover_data=["observed", "expected_range", "direction", "detector_agreement"],
+    )
+    return apply_bi_layout(
+        fig,
+        title="Detected Daily Anomalies (|Z-Score|) · التنبيهات اليومية",
+        x_title="Alert Date",
+        y_title="|Z-Score|",
+        height=340,
+        show_legend=True,
+    )
+
+
+def prepare_alerts_export_df(df: pd.DataFrame | None) -> pd.DataFrame:
+    """Return an export-safe copy of alerts with sequence fields joined as strings."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=list(df.columns) if df is not None else [])
+    export_df = df.copy()
+    if "detectors_triggered" in export_df.columns:
+        export_df["detectors_triggered"] = export_df["detectors_triggered"].map(
+            lambda vals: ", ".join(str(v) for v in vals)
+            if isinstance(vals, (list, tuple, set))
+            else ("" if vals is None else str(vals))
+        )
+    return export_df

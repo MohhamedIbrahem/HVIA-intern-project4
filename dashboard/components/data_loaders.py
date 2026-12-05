@@ -1,6 +1,6 @@
 # dashboard/components/data_loaders.py
 """
-P5-T02 / P5-T03: Cached read-only data loaders bridging Streamlit pages to `analytics`.
+P5-T02..P5-T06: Cached read-only data loaders bridging Streamlit pages to `analytics`.
 
 All database queries strictly target the `"analytics"` schema via read-only snapshots,
 cache serializable dictionaries with `@st.cache_data(ttl=300)`, and sanitize any
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 import streamlit as st
 from sqlalchemy import text
@@ -19,8 +19,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from analytics._common import execute_in_readonly_snapshot, validate_analytics_schema
+from analytics.anomaly import detect_anomalies
+from analytics.forecasting import ForecastMetric, generate_forecast
 from analytics.kpis import compute_executive_kpis
 from analytics.pricing import MarginBand, analyze_pricing, simulate_price_scenario
+from analytics.retention import analyze_retention
+from analytics.rfm import analyze_rfm
+from analytics.treasury import analyze_treasury
 from config.logging_config import get_logger
 from data_quality.rules._audit_common import quote_ident
 from db.connection import DatabaseConnectionError, DatabaseQueryError
@@ -56,7 +61,10 @@ _SQL_META_CATEGORIES = text(
     'ORDER BY category_name'
 )
 _SQL_META_PAYMENT_METHODS = text(
-    "SELECT DISTINCT COALESCE(NULLIF(TRIM(LOWER(method)), ''), 'unknown') AS method "
+    "SELECT DISTINCT COALESCE(NULLIF(TRIM(LOWER(method)), ''), 'unspecified') AS method "
+    'FROM "analytics".fact_treasury_movements '
+    'UNION '
+    "SELECT DISTINCT COALESCE(NULLIF(TRIM(LOWER(method)), ''), 'unspecified') AS method "
     'FROM "analytics".fact_payments '
     'ORDER BY method'
 )
@@ -77,7 +85,7 @@ def load_filter_metadata_uncached(
     *,
     session: Session | None = None,
 ) -> dict[str, Any]:
-    """Load non-PII sidebar filter options (`dim_dates`, `dim_branches`, `dim_sales_people`, `dim_products`, `fact_payments`)."""
+    """Load non-PII sidebar filter options (`dim_dates`, `dim_branches`, `dim_sales_people`, `dim_products`, `fact_treasury_movements`, `fact_payments`)."""
     safe = validate_analytics_schema(analytics_schema)
     _ = quote_ident(safe)
 
@@ -210,6 +218,132 @@ def fetch_price_scenario(
         date_from=date_from,
         date_to=date_to,
         branch_ids=branch_ids,
+        include_cancelled=include_cancelled,
+    )
+    return report.model_dump()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_customer_rfm(
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    as_of_date: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+    include_cancelled: bool = False,
+    include_archived: bool = False,
+    n_clusters: int = 4,
+    analytics_schema: str = "analytics",
+) -> dict[str, Any]:
+    """Cached P4-T03 `RFMAnalysisReport` dictionary (`ttl=300` seconds)."""
+    report = analyze_rfm(
+        analytics_schema=analytics_schema,
+        date_from=date_from,
+        date_to=date_to,
+        as_of_date=as_of_date,
+        branch_ids=branch_ids,
+        include_cancelled=include_cancelled,
+        include_archived=include_archived,
+        n_clusters=n_clusters,
+    )
+    return report.model_dump()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_customer_retention(
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    as_of_date: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+    include_cancelled: bool = False,
+    include_archived: bool = False,
+    analytics_schema: str = "analytics",
+) -> dict[str, Any]:
+    """Cached P4-T03 `RetentionAnalysisReport` dictionary (`ttl=300` seconds)."""
+    report = analyze_retention(
+        analytics_schema=analytics_schema,
+        date_from=date_from,
+        date_to=date_to,
+        as_of_date=as_of_date,
+        branch_ids=branch_ids,
+        include_cancelled=include_cancelled,
+        include_archived=include_archived,
+    )
+    return report.model_dump()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_treasury_recon(
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+    methods: tuple[str, ...] | None = None,
+    include_cancelled: bool = False,
+    analytics_schema: str = "analytics",
+) -> dict[str, Any]:
+    """Cached P4-T04 `TreasuryReconciliationReport` dictionary (`ttl=300` seconds)."""
+    report = analyze_treasury(
+        analytics_schema=analytics_schema,
+        date_from=date_from,
+        date_to=date_to,
+        branch_ids=branch_ids,
+        methods=methods,
+        include_cancelled=include_cancelled,
+    )
+    return report.model_dump()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_forecast_report(
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+    metric: ForecastMetric = "net_sales",
+    horizon_days: int = 7,
+    include_cancelled: bool = False,
+    clamp_non_negative: bool = True,
+    analytics_schema: str = "analytics",
+) -> dict[str, Any]:
+    """Cached P4-T05 `ForecastReport` dictionary (`ttl=300` seconds)."""
+    report = generate_forecast(
+        analytics_schema=analytics_schema,
+        date_from=date_from,
+        date_to=date_to,
+        branch_ids=branch_ids,
+        metric=metric,
+        horizon_days=horizon_days,
+        include_cancelled=include_cancelled,
+        clamp_non_negative=clamp_non_negative,
+    )
+    return report.model_dump()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_anomaly_report(
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+    metric: ForecastMetric = "net_sales",
+    window_days: int = 7,
+    z_threshold: float = 3.0,
+    contamination: float | Literal["auto"] = "auto",
+    include_cancelled: bool = False,
+    analytics_schema: str = "analytics",
+) -> dict[str, Any]:
+    """Cached P4-T06 `AnomalyReport` dictionary (`ttl=300` seconds)."""
+    report = detect_anomalies(
+        analytics_schema=analytics_schema,
+        date_from=date_from,
+        date_to=date_to,
+        branch_ids=branch_ids,
+        metric=metric,
+        window_days=window_days,
+        z_threshold=z_threshold,
+        contamination=contamination,
         include_cancelled=include_cancelled,
     )
     return report.model_dump()
