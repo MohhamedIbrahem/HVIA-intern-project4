@@ -727,6 +727,7 @@ class TestReferentialIntegration:
         assert j.exists() and j.stat().st_size > 100
         assert m.exists() and m.stat().st_size > 100
 
+    @pytest.mark.reset_tables("staging")
     def test_postgres_savepoint_recovery_preserves_caller_tx_and_unflushed_orm(self, db_session):
         """Missing table error in savepoint preserves caller DDL and unflushed ORM state."""
         db_session.execute(text("CREATE SCHEMA IF NOT EXISTS staging"))

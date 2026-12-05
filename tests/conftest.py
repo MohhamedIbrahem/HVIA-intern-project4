@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -126,14 +127,34 @@ def db_session_factory(db_engine: Engine) -> sessionmaker[Session]:
 
 
 @pytest.fixture
-def db_session(db_engine: Engine) -> Generator[Session, None, None]:
+def db_session(db_engine: Engine, request: pytest.FixtureRequest) -> Generator[Session, None, None]:
     """
     Provide a database session wrapped in an outer transaction + savepoint.
     Any writes or commits inside a test are rolled back completely on teardown.
+
+    Tests that build synthetic data inside a shared schema can request
+    ``@pytest.mark.reset_tables("staging")`` to drop that schema's committed
+    tables inside the savepoint first, so the test is isolated from a live ETL
+    run. Everything is rolled back on teardown.
     """
     connection = db_engine.connect()
     outer_tx = connection.begin()
     session = Session(bind=connection, join_transaction_mode="create_savepoint")
+    reset_marker = request.node.get_closest_marker("reset_tables")
+    if reset_marker is not None:
+        for schema in reset_marker.args:
+            table_names = session.execute(
+                text(
+                    "SELECT c.relname FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = :schema AND c.relkind IN ('r', 'p')"
+                ),
+                {"schema": schema},
+            ).scalars().all()
+            for table_name in table_names:
+                session.execute(
+                    text(f'DROP TABLE IF EXISTS "{schema}"."{table_name}" CASCADE')
+                )
     try:
         yield session
     finally:

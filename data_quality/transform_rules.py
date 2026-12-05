@@ -151,6 +151,7 @@ class RepairPipelineReport(BaseModel):
     tier1_phone_repairs: int = 0
     tier1_phone_nulled: int = 0
     tier1_temporal_flagged: int = 0
+    tier1_product_clusters_canonicalized: int = 0
     tier2_product_clusters_resolved: int = 0
     tier2_manual_matches_applied: int = 0
     tier2_duplicate_customers_flagged: int = 0
@@ -450,6 +451,7 @@ def run_repairs(
         tier1_phone = 0
         tier1_phone_nulled = 0
         tier1_temporal = 0
+        tier1_prod_canonical = 0
         tier2_clusters = 0
         tier2_manual = 0
         tier2_dup_cust = 0
@@ -605,7 +607,10 @@ def run_repairs(
             now_utc = datetime.now(UTC)
             for tbl_name, t_meta in sorted(meta.tables.items()):
                 col_names = {c.name for c in t_meta.columns}
-                if {"created_at", "updated_at"} <= col_names:
+                # Only `id`-keyed tables are processed; analytics dimensions use
+                # surrogate keys (e.g. `customer_id`) and must not be assumed to
+                # have an `id` column if a caller ever uses them as a source.
+                if {"id", "created_at", "updated_at"} <= col_names:
                     q_tbl = quote_ident(tbl_name)
                     bad_rows = active_session.execute(
                         text(
@@ -655,6 +660,35 @@ def run_repairs(
                         )
                     )
                     if len(cand_names) < 2:
+                        # Tier-1 Arabic normalization can collapse every member of a
+                        # cluster to one identical name. Canonicalize deterministically
+                        # and flag the rows so these duplicates are never silently
+                        # dropped from the repair report.
+                        if len(cl.record_ids) >= 2 and cand_names:
+                            canonical = cand_names[0]
+                            for pid in cl.record_ids:
+                                pid_int = int(pid)
+                                if pid_int not in pid_to_name:
+                                    continue
+                                repairer.apply_repair(
+                                    batch_id=batch_id,
+                                    schema_name=dst,
+                                    table_name="products",
+                                    record_pk=pid_int,
+                                    column_name="_canonical_product_name",
+                                    new_value=canonical,
+                                    rule_id="TIER1_CANONICAL_PRODUCT_IDENTICAL",
+                                    reason="Canonicalize identical normalized product names",
+                                    tier="Tier 1 Auto",
+                                    raw_pk=pid_int,
+                                    entity_type="products",
+                                )
+                                _append_dq_flag(
+                                    active_session, dst, "products", pid_int,
+                                    "DUPLICATE_PRODUCT_IDENTICAL_NAME",
+                                    status="TIER1_REPAIRED",
+                                )
+                            tier1_prod_canonical += 1
                         continue
                     c_hash = compute_cluster_hash(cand_names)
                     if not ai_ready:
@@ -930,6 +964,7 @@ def run_repairs(
                     tier1_phone_repairs=tier1_phone,
                     tier1_phone_nulled=tier1_phone_nulled,
                     tier1_temporal_flagged=tier1_temporal,
+                    tier1_product_clusters_canonicalized=tier1_prod_canonical,
                     tier2_product_clusters_resolved=tier2_clusters,
                     tier2_manual_matches_applied=tier2_manual,
                     tier2_duplicate_customers_flagged=tier2_dup_cust,
@@ -963,6 +998,7 @@ def run_repairs(
             tier1_phone_repairs=tier1_phone,
             tier1_phone_nulled=tier1_phone_nulled,
             tier1_temporal_flagged=tier1_temporal,
+            tier1_product_clusters_canonicalized=tier1_prod_canonical,
             tier2_product_clusters_resolved=tier2_clusters,
             tier2_manual_matches_applied=tier2_manual,
             tier2_duplicate_customers_flagged=tier2_dup_cust,
