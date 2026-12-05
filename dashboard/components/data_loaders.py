@@ -23,8 +23,18 @@ from analytics.kpis import compute_executive_kpis
 from analytics.pricing import MarginBand, analyze_pricing, simulate_price_scenario
 from config.logging_config import get_logger
 from data_quality.rules._audit_common import quote_ident
+from db.connection import DatabaseConnectionError, DatabaseQueryError
 
 logger = get_logger("dashboard.data_loaders")
+
+DB_HANDLED_ERRORS: tuple[type[Exception], ...] = (
+    SQLAlchemyError,
+    DatabaseQueryError,
+    DatabaseConnectionError,
+    PermissionError,
+    ValueError,
+    RuntimeError,
+)
 
 _DSN_REDACT_RE = re.compile(r"[a-zA-Z0-9_+-]+://[^\s'\"`]+")
 
@@ -186,6 +196,7 @@ def fetch_price_scenario(
     elasticity: float = 0.0,
     date_from: date | None = None,
     date_to: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
     include_cancelled: bool = False,
     analytics_schema: str = "analytics",
 ) -> dict[str, Any]:
@@ -198,6 +209,7 @@ def fetch_price_scenario(
         analytics_schema=analytics_schema,
         date_from=date_from,
         date_to=date_to,
+        branch_ids=branch_ids,
         include_cancelled=include_cancelled,
     )
     return report.model_dump()
@@ -205,7 +217,7 @@ def fetch_price_scenario(
 
 def log_and_format_error(stage: str, exc: Exception) -> str:
     """Log safe warning on UI query error and return user-friendly banner message."""
-    if isinstance(exc, SQLAlchemyError):
+    if isinstance(exc, (SQLAlchemyError, DatabaseQueryError, DatabaseConnectionError)):
         logger.warning("%s database error (%s): %s", stage, type(exc).__name__, format_safe_db_error(exc))
     else:
         logger.warning("%s execution error (%s)", stage, type(exc).__name__)

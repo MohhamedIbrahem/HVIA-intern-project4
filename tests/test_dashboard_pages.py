@@ -24,6 +24,7 @@ from streamlit.testing.v1 import AppTest
 
 from analytics.kpis import KPIFilter, compute_kpis_from_records
 from analytics.pricing import (
+    MARGIN_BAND_HIGH,
     PricingFilter,
     analyze_pricing_from_records,
     simulate_price_scenario_from_records,
@@ -32,6 +33,11 @@ from dashboard.components.data_loaders import (
     format_safe_db_error,
     load_filter_metadata_uncached,
 )
+from dashboard.components.page_helpers import (
+    build_band_comparison_figure,
+    build_pricing_scatter_figure,
+)
+from db.connection import DatabaseQueryError
 
 # ---------------------------------------------------------------------------
 # Deterministic Non-PII Synthetic Analytics Fixtures
@@ -218,6 +224,7 @@ def _fake_simulate_scenario(**kwargs):
         elasticity=kwargs.get("elasticity", 0.0),
         date_from=kwargs.get("date_from"),
         date_to=kwargs.get("date_to"),
+        branch_ids=kwargs.get("branch_ids"),
         include_cancelled=bool(kwargs.get("include_cancelled", False)),
     )
 
@@ -294,11 +301,11 @@ class TestExecutiveCommandPage:
             assert at.metric[2].value == "0"
             assert len(at.info) >= 1
 
-        # Simulated DB error renders friendly error banner without leaking DSN
+        # Simulated DatabaseQueryError renders friendly error banner without leaking DSN
         st.cache_data.clear()
         with patch(
             "dashboard.components.data_loaders.load_filter_metadata_uncached",
-            side_effect=RuntimeError("postgresql://u:secret@localhost:5433/db down"),
+            side_effect=DatabaseQueryError("postgresql://u:secret@localhost:5433/db down"),
         ):
             at_err = AppTest.from_file(exec_page, default_timeout=15).run()
             assert not at_err.exception
@@ -339,9 +346,46 @@ class TestPricingProfitPage:
             assert not at.exception
             assert at.metric[4].value == "1,800.00 EGP"
 
-            # Switch diagnostic views (Full Catalog, Discount Impact) cleanly
+            # Switch diagnostic views (Full Catalog -> verify *100% margin display, Discount Impact)
             view_ctrl = next(c for c in at.segmented_control if c.key == "pricing_diagnostic_view")
             view_ctrl.set_value("Full Product Catalog").run()
             assert not at.exception
+            cat_table = at.dataframe[0].value
+            assert cat_table.loc[cat_table["sku"] == "SKU-001", "catalog_margin_pct"].iloc[0] == pytest.approx(60.0)
             view_ctrl.set_value("Discount Impact").run()
             assert not at.exception
+
+            # Select canonical MarginBand subset ("High (≥40%)") via st.pills cleanly
+            band_ctrl = next(w for w in at.sidebar.get("pills") if w.key == "pricing_margin_bands_filter")
+            band_ctrl.set_value([MARGIN_BAND_HIGH]).run()
+            assert not at.exception
+            assert at.metric[0].value == "1"
+
+            # Branch filter restricts What-If scenario quantities cleanly (Branch 2 has 0 sales of SKU #1 -> 1.0 fallback)
+            branch_ms = at.sidebar.multiselect[0]
+            branch_ms.select("فرع الإسكندرية (#2)").run()
+            assert not at.exception
+            sim_rev_metric = next(m for m in at.metric if "Simulated Revenue" in m.label)
+            assert sim_rev_metric.value == "180.00 EGP"  # 1.0 unit fallback * 150 * 1.20 = 180.00 EGP
+
+            # Reset filters clears both shared filters AND Pricing-owned catalog selections
+            only_alt_toggle = next(t for t in at.sidebar.toggle if t.key == "pricing_only_altered_toggle")
+            only_alt_toggle.set_value(True).run()
+            reset_btn = next(b for b in at.sidebar.button if b.key == "pricing_reset_filters_btn")
+            reset_btn.click().run()
+            assert not at.exception
+            assert at.session_state["pricing_categories_filter"] == []
+            assert at.session_state["pricing_margin_bands_filter"] == []
+            assert at.session_state["pricing_only_altered_toggle"] is False
+            assert at.session_state["hvia_filter_date_range"] == (date(2026, 2, 1), date(2026, 2, 15))
+
+    def test_pricing_chart_units_and_margin_pct_scaling(self):
+        rep = _fake_analyze_pricing()
+        band_fig = build_band_comparison_figure(rep)
+        bases = {tr.name for tr in band_fig.data}
+        assert "Catalog SKUs" in bases
+        assert "Historical Invoice Lines" in bases
+
+        scatter_fig = build_pricing_scatter_figure(rep)
+        # SKU-001 has price=150, cost=60 -> 60.0% margin plotted above 40% reference
+        assert float(scatter_fig.data[0].y[0]) == pytest.approx(60.0)

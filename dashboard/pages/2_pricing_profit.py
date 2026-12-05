@@ -13,9 +13,13 @@ from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
-from sqlalchemy.exc import SQLAlchemyError
 
-from analytics.pricing import MarginBand, PriceScenarioReport, PricingAnalysisReport
+from analytics.pricing import (
+    MARGIN_BAND_ORDER,
+    MarginBand,
+    PriceScenarioReport,
+    PricingAnalysisReport,
+)
 from dashboard.components.arabic import bilingual_label, format_egp
 from dashboard.components.cards import (
     inject_dashboard_css,
@@ -26,6 +30,7 @@ from dashboard.components.cards import (
 )
 from dashboard.components.charts import render_plotly_chart
 from dashboard.components.data_loaders import (
+    DB_HANDLED_ERRORS,
     fetch_filter_metadata,
     fetch_price_scenario,
     fetch_pricing_analysis,
@@ -34,6 +39,7 @@ from dashboard.components.data_loaders import (
 from dashboard.components.exports import render_export_buttons
 from dashboard.components.filters import (
     render_sidebar_filters,
+    reset_filter_state,
     resolve_multiselect_strings,
 )
 from dashboard.components.page_helpers import (
@@ -67,10 +73,18 @@ st.info(
 
 try:
     meta = fetch_filter_metadata()
-except (SQLAlchemyError, PermissionError, ValueError, RuntimeError) as exc:
+except DB_HANDLED_ERRORS as exc:
     render_status_badge("Database Unavailable", "error")
     st.error(log_and_format_error("dashboard.pricing_profit.metadata", exc), title="Unable to load catalog filters")
     st.stop()
+
+
+def _reset_pricing_filters() -> None:
+    reset_filter_state(meta.get("min_date"), meta.get("max_date"))
+    st.session_state["pricing_categories_filter"] = []
+    st.session_state["pricing_margin_bands_filter"] = []
+    st.session_state["pricing_only_altered_toggle"] = False
+
 
 flt = render_sidebar_filters(
     min_date=meta.get("min_date"),
@@ -80,10 +94,11 @@ flt = render_sidebar_filters(
     show_methods=False,
     show_include_cancelled=True,
     key_prefix="pricing",
+    on_reset=_reset_pricing_filters,
 )
 
 all_categories: list[str] = list(meta.get("categories", ()))
-band_options: list[MarginBand] = ["high", "normal", "low", "missing_price"]
+band_options: list[MarginBand] = list(MARGIN_BAND_ORDER)
 
 with st.sidebar:
     st.subheader(bilingual_label("Catalog Filters", "فلاتر الكتالوج"))
@@ -124,7 +139,7 @@ try:
         only_catalog_altered=only_altered,
     )
     report = PricingAnalysisReport.model_validate(raw_report)
-except (SQLAlchemyError, PermissionError, ValueError, RuntimeError) as exc:
+except DB_HANDLED_ERRORS as exc:
     render_status_badge("Query Failed", "error")
     st.error(log_and_format_error("dashboard.pricing_profit.analysis", exc), title="Pricing analysis failed")
     st.stop()
@@ -210,22 +225,26 @@ elif active_view == "Full Product Catalog":
     if products_df.empty:
         render_empty_state(title="No products in selection")
     else:
+        cat_display = products_df[
+            [
+                "sku",
+                "name",
+                "category_name",
+                "catalog_sale_price",
+                "catalog_cost_price",
+                "catalog_unit_margin",
+                "catalog_margin_pct",
+                "catalog_margin_band",
+                "price_invalid",
+                "historical_units_sold",
+                "historical_revenue",
+            ]
+        ].copy()
+        cat_display["catalog_margin_pct"] = (
+            pd.to_numeric(cat_display["catalog_margin_pct"], errors="coerce") * 100.0
+        )
         st.dataframe(
-            products_df[
-                [
-                    "sku",
-                    "name",
-                    "category_name",
-                    "catalog_sale_price",
-                    "catalog_cost_price",
-                    "catalog_unit_margin",
-                    "catalog_margin_pct",
-                    "catalog_margin_band",
-                    "price_invalid",
-                    "historical_units_sold",
-                    "historical_revenue",
-                ]
-            ],
+            cat_display,
             hide_index=True,
             alt="Full product pricing table with catalog costs, margins, and zero-price indicators",
             column_config={
@@ -333,10 +352,11 @@ with st.container(border=True):
                 elasticity=elasticity,
                 date_from=flt.date_from,
                 date_to=flt.date_to,
+                branch_ids=flt.branch_ids,
                 include_cancelled=flt.include_cancelled,
             )
             scenario = PriceScenarioReport.model_validate(raw_scenario)
-        except (SQLAlchemyError, PermissionError, ValueError, RuntimeError) as exc:
+        except DB_HANDLED_ERRORS as exc:
             st.error(log_and_format_error("dashboard.pricing_profit.scenario", exc), title="What-If simulation failed")
             scenario = None
 
@@ -350,21 +370,28 @@ with st.container(border=True):
         )
         scen_df = scenario.scenario_df()
         if not scen_df.empty:
+            scen_display = scen_df[
+                [
+                    "sku",
+                    "name",
+                    "baseline_sale_price",
+                    "simulated_sale_price",
+                    "baseline_margin_pct",
+                    "simulated_margin_pct",
+                    "baseline_profit",
+                    "simulated_profit",
+                    "profit_delta",
+                    "band_changed",
+                ]
+            ].copy()
+            scen_display["baseline_margin_pct"] = (
+                pd.to_numeric(scen_display["baseline_margin_pct"], errors="coerce") * 100.0
+            )
+            scen_display["simulated_margin_pct"] = (
+                pd.to_numeric(scen_display["simulated_margin_pct"], errors="coerce") * 100.0
+            )
             st.dataframe(
-                scen_df[
-                    [
-                        "sku",
-                        "name",
-                        "baseline_sale_price",
-                        "simulated_sale_price",
-                        "baseline_margin_pct",
-                        "simulated_margin_pct",
-                        "baseline_profit",
-                        "simulated_profit",
-                        "profit_delta",
-                        "band_changed",
-                    ]
-                ],
+                scen_display,
                 hide_index=True,
                 alt="Per-product What-If baseline versus simulated price, margin, and profit breakdown",
                 column_config={

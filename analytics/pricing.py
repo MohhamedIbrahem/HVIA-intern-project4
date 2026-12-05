@@ -1074,6 +1074,7 @@ def simulate_price_scenario_from_records(
     elasticity: Decimal | float = 0.0,
     date_from: date | None = None,
     date_to: date | None = None,
+    branch_ids: Sequence[int] | None = None,
     include_cancelled: bool = False,
     analytics_schema: str = "analytics",
 ) -> PriceScenarioReport:
@@ -1090,6 +1091,7 @@ def simulate_price_scenario_from_records(
     delta_p = _to_clean_decimal(price_delta_pct, Decimal(0))
     delta_c = _to_clean_decimal(cost_delta_pct, Decimal(0))
     elast = _to_clean_decimal(elasticity, Decimal(0))
+    branch_tuple = _normalize_id_tuple(branch_ids)
 
     prod_rows = _records_from_input(products)
     item_rows = _records_from_input(invoice_items)
@@ -1099,7 +1101,7 @@ def simulate_price_scenario_from_records(
         inv_rows,
         date_from=date_from,
         date_to=date_to,
-        branch_ids=None,
+        branch_ids=branch_tuple,
         include_cancelled=include_cancelled,
     )
     scoped_items = _filter_invoice_items(
@@ -1108,7 +1110,7 @@ def simulate_price_scenario_from_records(
         included_invoice_ids=included_inv_ids,
         date_from=date_from,
         date_to=date_to,
-        branch_ids=None,
+        branch_ids=branch_tuple,
         include_cancelled=include_cancelled,
     )
 
@@ -1257,6 +1259,7 @@ def simulate_price_scenario(
     invoices: Sequence[Mapping[str, Any]] | pd.DataFrame | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
+    branch_ids: Sequence[int] | None = None,
     include_cancelled: bool = False,
     require_consistent_snapshot: bool = True,
 ) -> PriceScenarioReport:
@@ -1277,6 +1280,7 @@ def simulate_price_scenario(
             elasticity=elasticity,
             date_from=date_from,
             date_to=date_to,
+            branch_ids=branch_ids,
             include_cancelled=include_cancelled,
             analytics_schema=safe_schema,
         )
@@ -1293,6 +1297,7 @@ def simulate_price_scenario(
             elasticity=elasticity,
             date_from=date_from,
             date_to=date_to,
+            branch_ids=branch_ids,
             include_cancelled=include_cancelled,
             analytics_schema=safe_schema,
         )

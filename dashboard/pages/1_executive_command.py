@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
-from sqlalchemy.exc import SQLAlchemyError
 
 from analytics.kpis import ExecutiveDashboardSummary
 from dashboard.components.arabic import bilingual_label
@@ -26,6 +25,7 @@ from dashboard.components.cards import (
 )
 from dashboard.components.charts import render_plotly_chart
 from dashboard.components.data_loaders import (
+    DB_HANDLED_ERRORS,
     fetch_executive_kpis,
     fetch_filter_metadata,
     log_and_format_error,
@@ -54,7 +54,7 @@ render_section_header(
 
 try:
     meta = fetch_filter_metadata()
-except (SQLAlchemyError, PermissionError, ValueError, RuntimeError) as exc:
+except DB_HANDLED_ERRORS as exc:
     render_status_badge("Database Unavailable", "error")
     st.error(log_and_format_error("dashboard.executive_command.metadata", exc), title="Unable to load filter options")
     st.stop()
@@ -79,7 +79,7 @@ try:
         include_cancelled=flt.include_cancelled,
     )
     summary = ExecutiveDashboardSummary.model_validate(raw_summary)
-except (SQLAlchemyError, PermissionError, ValueError, RuntimeError) as exc:
+except DB_HANDLED_ERRORS as exc:
     render_status_badge("Query Failed", "error")
     st.error(log_and_format_error("dashboard.executive_command.kpis", exc), title="Executive KPI calculation failed")
     st.stop()

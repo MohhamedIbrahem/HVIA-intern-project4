@@ -258,10 +258,11 @@ def init_filter_session_state(
     st.session_state.setdefault(_KEY_INCLUDE_CANCELLED, False)
 
 
-def _reset_filter_state(
+def reset_filter_state(
     default_date_from: date | None,
     default_date_to: date | None,
 ) -> None:
+    """Restore shared sidebar filter keys in `st.session_state` to their initial defaults."""
     st.session_state[_KEY_DATE_RANGE] = (
         (default_date_from, default_date_to)
         if default_date_from is not None and default_date_to is not None
@@ -271,6 +272,9 @@ def _reset_filter_state(
     st.session_state[_KEY_SALES_REPS] = []
     st.session_state[_KEY_METHODS] = []
     st.session_state[_KEY_INCLUDE_CANCELLED] = False
+
+
+_reset_filter_state = reset_filter_state
 
 
 def render_sidebar_filters(

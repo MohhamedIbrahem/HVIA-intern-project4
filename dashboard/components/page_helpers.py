@@ -15,7 +15,14 @@ import plotly.express as px
 import plotly.graph_objects as go
 
 from analytics.kpis import ExecutiveDashboardSummary
-from analytics.pricing import PriceScenarioReport, PricingAnalysisReport
+from analytics.pricing import (
+    MARGIN_BAND_HIGH,
+    MARGIN_BAND_INVALID,
+    MARGIN_BAND_LOW,
+    MARGIN_BAND_NORMAL,
+    PriceScenarioReport,
+    PricingAnalysisReport,
+)
 from dashboard.components.arabic import format_delta, format_egp
 from dashboard.components.cards import KPICardSpec
 from dashboard.components.charts import (
@@ -29,17 +36,17 @@ from dashboard.components.charts import (
 )
 
 BAND_DISPLAY_LABELS: dict[str, str] = {
-    "high": "High (≥40%)",
-    "normal": "Normal (20–40%)",
-    "low": "Low (<20%)",
-    "missing_price": "Zero / Missing Price",
+    MARGIN_BAND_HIGH: MARGIN_BAND_HIGH,
+    MARGIN_BAND_NORMAL: MARGIN_BAND_NORMAL,
+    MARGIN_BAND_LOW: MARGIN_BAND_LOW,
+    MARGIN_BAND_INVALID: MARGIN_BAND_INVALID,
 }
 
 BAND_COLORS: dict[str, str] = {
-    "high": BI_COLORS["success"],
-    "normal": BI_COLORS["primary"],
-    "low": BI_COLORS["warning"],
-    "missing_price": BI_COLORS["danger"],
+    MARGIN_BAND_HIGH: BI_COLORS["success"],
+    MARGIN_BAND_NORMAL: BI_COLORS["primary"],
+    MARGIN_BAND_LOW: BI_COLORS["warning"],
+    MARGIN_BAND_INVALID: BI_COLORS["danger"],
 }
 
 
@@ -246,11 +253,14 @@ def build_pricing_kpi_cards(report: PricingAnalysisReport) -> list[KPICardSpec]:
 
 
 def build_band_comparison_figure(report: PricingAnalysisReport) -> go.Figure:
-    """Build grouped bar chart comparing Catalog vs Historical margin band product counts."""
+    """Build grouped bar chart comparing Catalog SKUs vs Historical Invoice Lines by margin band."""
     cat_df = report.catalog_bands_df()
     hist_df = report.historical_bands_df()
     rows: list[dict[str, object]] = []
-    for source_label, frame in (("Catalog Price", cat_df), ("Historical Invoices", hist_df)):
+    for source_label, frame in (
+        ("Catalog SKUs", cat_df),
+        ("Historical Invoice Lines", hist_df),
+    ):
         if frame.empty:
             continue
         for r in frame.to_dict(orient="records"):
@@ -258,7 +268,7 @@ def build_band_comparison_figure(report: PricingAnalysisReport) -> go.Figure:
             rows.append(
                 {
                     "Margin Band": BAND_DISPLAY_LABELS.get(band_key, band_key),
-                    "Product Count": int(r.get("item_count") or 0),
+                    "Count": int(r.get("item_count") or 0),
                     "Basis": source_label,
                 }
             )
@@ -271,12 +281,12 @@ def build_band_comparison_figure(report: PricingAnalysisReport) -> go.Figure:
     return build_bar_chart(
         df,
         x="Margin Band",
-        y="Product Count",
+        y="Count",
         color="Basis",
         barmode="group",
-        title="Margin Band Distribution (Catalog vs Historical) · شرائح الهامش",
+        title="Margin Band Distribution (Catalog SKUs vs Historical Lines) · شرائح الهامش",
         x_title="Margin Band",
-        y_title="SKU Count",
+        y_title="Count (SKUs / Invoice Lines)",
         text_auto=".0f",
     )
 
@@ -291,7 +301,8 @@ def build_pricing_scatter_figure(report: PricingAnalysisReport) -> go.Figure:
         )
     plot_df = df.copy()
     plot_df["cost_num"] = pd.to_numeric(plot_df["catalog_cost_price"], errors="coerce")
-    plot_df["margin_num"] = pd.to_numeric(plot_df["catalog_margin_pct"], errors="coerce")
+    # Convert margin ratio (0.60) into percentage points (60.0) for display against 20%/40% thresholds
+    plot_df["margin_num"] = pd.to_numeric(plot_df["catalog_margin_pct"], errors="coerce") * 100.0
     plot_df["units_num"] = (
         pd.to_numeric(plot_df["historical_units_sold"], errors="coerce").fillna(0.0).clip(lower=0.0)
     )
