@@ -150,11 +150,13 @@ ollama list
 
 ### 6. Run ETL Pipeline & Post-Repair Validation
 
+Choose **only one** of the two ETL modes below (running `--no-ai` second replaces `staging` tables and overwrites any previously accepted Ollama product matches with offline fallback results):
+
 ```bash
-# Full ETL (with local Ollama Tier-2 advisor, falling back gracefully if offline)
+# Option A: Full ETL (with local Ollama Tier-2 advisor, falling back gracefully if offline)
 python -m etl.pipeline --json-out reports/etl_pipeline_summary.json
 
-# Deterministic ETL bypassing live Ollama timeouts (routes Tier-2 candidates to dq_audit.review_queue)
+# Option B (alternative): Deterministic ETL bypassing live Ollama timeouts (routes Tier-2 candidates to dq_audit.review_queue)
 python -m etl.pipeline --no-ai --json-out reports/etl_pipeline_summary.json
 
 # Run Pandera (19 contracts) & SQL business-rule validation
@@ -162,6 +164,18 @@ python -m data_quality.validator --json-out reports/data_quality_final_report.js
 ```
 
 ### 7. Launch the Interactive BI Dashboard
+
+#### Option A: Full Dockerized Stack (PostgreSQL + Cold-Start Guard + Streamlit)
+
+```bash
+# Builds slim dashboard image, verifies raw/analytics/reports idempotently, and launches Streamlit
+docker compose up -d
+docker compose ps
+```
+
+*(Within the `1.916 GiB` Docker VM RAM budget: `postgres` = `512m`, `dashboard` = `768m`, while Ollama stays natively on the Windows host via `http://host.docker.internal:11434`.)*
+
+#### Option B: Local Conda Environment
 
 ```bash
 streamlit run dashboard/app.py
@@ -176,10 +190,12 @@ Open `http://localhost:8501` in a browser to access the **Overview & System Heal
 | Document | Description |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | 3-schema PostgreSQL architecture, RBAC isolation, local Ollama & async lifecycle design |
-| [docs/schema_documentation.md](docs/schema_documentation.md) | Catalog metadata for all 42 `raw` tables, 5 ENUMs, 70 FKs, 11 `analytics` tables & 7 `dq_audit` tables |
+| [docs/schema_documentation.md](docs/schema_documentation.md) | Catalog metadata for all 42 `raw` tables, 5 ENUMs, and 70 FKs |
+| [docs/analytics_and_audit_schema.md](docs/analytics_and_audit_schema.md) | Analytical star schema (`analytics` · 11 tables) & governance audit schema (`dq_audit` · 7 tables) |
 | [docs/etl_documentation.md](docs/etl_documentation.md) | 6-checkpoint `raw -> staging -> analytics` ETL lineage, margin/treasury transforms & idempotency |
 | [docs/data_quality_report.md](docs/data_quality_report.md) | Validated before/after remediation metrics, scope notes, and zero-regression proof |
 | [docs/testing_and_troubleshooting.md](docs/testing_and_troubleshooting.md) | Offline/integration test commands, coverage gate, security audit & troubleshooting runbook |
+| [docs/demo_script.md](docs/demo_script.md) | Live 6–8 minute presentation & platform walkthrough script |
 
 ---
 
@@ -209,4 +225,4 @@ ruff check .
 - **Phase 3 (AI Engine, Automated Repair & ETL):** `COMPLETED` (7/7 tasks — `PR #11`–`#17`; `raw -> staging -> analytics` idempotent ETL loading 4,548 analytics rows, 19/19 Pandera contracts & 8/8 SQL rules passed)
 - **Phase 4 (Analytics & ML Engines):** `COMPLETED` (6/6 tasks — `PR #18`, `#21`–`#23`; KPIs, pricing, RFM/retention, treasury reconciliation, walk-forward forecasting & ensemble anomaly detection)
 - **Phase 5 (Interactive BI Dashboards):** `COMPLETED` (7/7 tasks — `PR #24`–`#27`; shared Arabic/RTL UI kit, 5 BI apps, unified `dashboard/app.py`, persistent cross-page filters, and error boundaries)
-- **Phase 6 (QA, Security & Documentation):** `IN_PROGRESS` (`P6-T01` coverage gate, `P6-T02` security audit, `P6-T03` technical docs suite active on `feature/p6-t01-t02-t03-qa-security-docs`; `P6-T04` Docker Streamlit deployment next)
+- **Phase 6 (QA, Security, Documentation & Docker Deployment):** `COMPLETED` (`P6-T01` >=80% coverage gate, `P6-T02` security audit, `P6-T03` technical docs suite, `P6-T04` Dockerized Streamlit deployment & live demo script)

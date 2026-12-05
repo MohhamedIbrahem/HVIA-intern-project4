@@ -26,8 +26,10 @@ import data_quality as dq_pkg
 import db as db_pkg
 import db.connection as db_conn
 import db.queries as db_queries
+import etl.docker_entrypoint as docker_entry
 import etl.load as etl_load
 import etl.pipeline as etl_pipeline
+import etl.restore as etl_restore
 from ai.advisor import AIAdvisor, deterministic_payment_fallback
 from ai.client import OllamaClient
 from analytics._common import (
@@ -1080,3 +1082,66 @@ class TestDQTransformOutliersAndPipelineUnits:
         assert apply_filter_to_dataframe(df, DashboardFilterState(sales_person_ids=())).empty
         assert apply_filter_to_dataframe(df, DashboardFilterState(methods=()), method_col="method").empty
         assert apply_filter_to_dataframe(None, flt).empty
+
+    def test_docker_entrypoint_and_direct_psql_branches(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setenv("HVIA_IN_DOCKER", "1")
+        assert etl_restore._direct_psql_enabled() is True
+        monkeypatch.delenv("HVIA_IN_DOCKER", raising=False)
+        assert etl_restore._direct_psql_enabled() is False
+
+        assert docker_entry._env_flag("NONEXISTENT_FLAG_XYZ", default=True) is True
+        monkeypatch.setenv("HVIA_TEST_FLAG", "yes")
+        assert docker_entry._env_flag("HVIA_TEST_FLAG", default=False) is True
+
+        summary_p = tmp_path / "etl_pipeline_summary.json"
+        dq_p = tmp_path / "data_quality_final_report.json"
+        summary_p.write_text("{}", encoding="utf-8")
+        dq_p.write_text("{}", encoding="utf-8")
+
+        # Fast-path boot when public/raw/analytics + reports all exist
+        with (
+            patch("etl.docker_entrypoint.wait_for_db"),
+            patch("etl.docker_entrypoint._count_schema_tables", side_effect=[42, 42, 11, 11]),
+            patch("etl.docker_entrypoint.app_health_check", return_value=True),
+            patch("etl.docker_entrypoint._analytics_fact_invoices_count", return_value=4548),
+        ):
+            res = docker_entry.ensure_runtime_bootstrap(summary_json_path=summary_p, dq_json_path=dq_p)
+            assert res["etl_executed"] is False
+            assert res["analytics_invoices"] == 4548
+
+        # Missing analytics triggers idempotent ETL + validation export
+        summary_missing = tmp_path / "new_etl.json"
+        dq_missing = tmp_path / "new_dq.json"
+        mock_etl_rep = MagicMock()
+        mock_etl_rep.model_dump_json.return_value = '{"status":"COMPLETED"}'
+        mock_val_rep = MagicMock()
+        mock_val_rep.model_dump_json.return_value = '{"passed":true}'
+        with (
+            patch("etl.docker_entrypoint.wait_for_db"),
+            patch("etl.docker_entrypoint._count_schema_tables", side_effect=[42, 42, 0, 11]),
+            patch("etl.docker_entrypoint.app_health_check", return_value=True),
+            patch("etl.docker_entrypoint._analytics_fact_invoices_count", side_effect=[0, 4548]),
+            patch("etl.docker_entrypoint.run_etl_pipeline", return_value=mock_etl_rep) as mock_run_etl,
+            patch("etl.docker_entrypoint.validate_post_repair", return_value=mock_val_rep) as mock_val,
+        ):
+            res2 = docker_entry.ensure_runtime_bootstrap(
+                summary_json_path=summary_missing,
+                dq_json_path=dq_missing,
+            )
+            assert res2["etl_executed"] is True
+            mock_run_etl.assert_called_once()
+            mock_val.assert_called_once()
+            assert summary_missing.is_file() and dq_missing.is_file()
+
+        # Empty public schema without dump raises clear actionable RuntimeError
+        with (
+            patch("etl.docker_entrypoint.wait_for_db"),
+            patch("etl.docker_entrypoint._count_schema_tables", return_value=0),
+            patch("etl.docker_entrypoint._resolve_dump_candidate", return_value=None),
+            pytest.raises(RuntimeError, match="public.*empty"),
+        ):
+            docker_entry.ensure_runtime_bootstrap(summary_json_path=summary_p, dq_json_path=dq_p)
+
+        # CLI --bootstrap-only exits 0 cleanly
+        with patch("etl.docker_entrypoint.ensure_runtime_bootstrap", return_value={"etl_executed": False}):
+            assert docker_entry.main(["--bootstrap-only"]) == 0

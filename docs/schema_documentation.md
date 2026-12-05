@@ -1350,33 +1350,6 @@ flowchart LR
 
 ---
 
-## Star Schema (`analytics` · 11 Tables) & Audit Schema (`dq_audit` · 7 Tables)
+## Related Schemas
 
-### `analytics` Star Schema (`etl/load.py`)
-Granted strictly `SELECT`-only to `amira_readonly` (`hvia_app`):
-
-| Table | Kind | Purpose |
-|---|---|---|
-| `dim_branches` | Dimension | Store branches (`branch_id`, `name`, `dq_status`, `created_cairo_date`) |
-| `dim_sales_people` | Dimension | Pseudonymous sales representatives (`sales_person_id`, normalized name, `branch_id`) |
-| `dim_customers` | Dimension | Customer dimensions (`customer_id`, `_phone_valid`, `_is_duplicate_suspect`, non-PII analytics view) |
-| `dim_products` | Dimension | Catalog products, current prices/margins (`margin_band`, `price_invalid`), and `_canonical_product_name` |
-| `dim_dates` | Dimension | Continuous daily calendar with `Africa/Cairo` keys and Fri/Sat `is_weekend` flag |
-| `fact_invoices` | Fact | Historical invoice totals, discounts, valid-order flags (`is_valid_order`), and Cairo dates |
-| `fact_invoice_items` | Fact | Historical line items preserving verbatim `unit_sale_price`/`line_total` + margin bands |
-| `fact_payments` | Fact | Payment receipts linked to `payment_proofs` (`has_proof`) and normalized `method` |
-| `fact_expenses` | Fact | Operating expense transactions grouped by branch and normalized method |
-| `fact_treasury_movements` | Fact | Unified signed (`IN`/`OUT`) movement ledger across all 6 treasury sources |
-| `dq_summary_metrics` | Audit Mart | ETL batch totals, historical parity metrics, and Pandera/review queue counts |
-
-### `dq_audit` Governance Schema (`data_quality/repairer.py`, `data_quality/review_queue.py`)
-
-| Table | Purpose |
-|---|---|
-| `repair_batches` | Batch run metadata (`batch_id`, `status`, `executed_by`, timestamps) |
-| `repair_log` | Reversible field-level audit trail (`old_value`, `new_value`, JSON typed scalar encoding, `rule_id`) |
-| `lineage_links` | End-to-end record lineage (`raw` PK -> `staging` PK -> `analytics` entity) |
-| `ai_suggestions` | Local `qwen3.5:4b` responses cached by normalized cluster SHA-256 hash + validator verdict |
-| `financial_discrepancies` | Computed vs stored invoice/payment variances (`base_key`, `OPEN`/`EXPLAINED`/`RESOLVED`) |
-| `duplicate_clusters` | Candidate duplicate customer/product clusters flagged for non-destructive review |
-| `review_queue` | Tier-2 AI & Tier-3 human review queue (`PENDING`/`APPROVED`/`REJECTED`/`DEFERRED`, `evidence_revision`) |
+For the populated analytical star schema (`analytics` · 11 tables) and governance audit tables (`dq_audit` · 7 tables), see [analytics_and_audit_schema.md](analytics_and_audit_schema.md).

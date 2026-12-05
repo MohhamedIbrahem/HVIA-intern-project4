@@ -72,6 +72,51 @@ _CREDENTIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_SCHEMA_REF_RE = re.compile(
+    r"""(?:^|[^A-Za-z0-9_])(?:["']?(?:raw|staging)["']?\s*\.)""",
+    re.IGNORECASE,
+)
+
+
+def _is_forbidden_ai_module(module_path: str) -> bool:
+    """Return True if `module_path` equals or descends from a forbidden external AI SDK."""
+    return module_path in _FORBIDDEN_AI_MODULES or any(
+        module_path.startswith(f"{mod}.") for mod in _FORBIDDEN_AI_MODULES
+    )
+
+
+def _find_forbidden_ai_imports(source: str, label: str = "<source>") -> list[str]:
+    """Scan Python source AST for external cloud LLM imports while preserving non-AI namespaces."""
+    tree = ast.parse(source, filename=label)
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _is_forbidden_ai_module(alias.name):
+                    offenders.append(f"{label}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if _is_forbidden_ai_module(node.module):
+                offenders.append(f"{label}: from {node.module}")
+                continue
+            for alias in node.names:
+                resolved = f"{node.module}.{alias.name}"
+                if _is_forbidden_ai_module(resolved):
+                    offenders.append(f"{label}: from {node.module} import {alias.name}")
+    return offenders
+
+
+def _find_forbidden_schema_refs(source: str) -> list[str]:
+    """Return string literals referencing quoted or unquoted `raw.` / `staging.` SQL schemas."""
+    tree = ast.parse(source)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            match = _SCHEMA_REF_RE.search(node.value)
+            if match:
+                hits.append(match.group(0).strip())
+    return hits
+
+
 def _git_tracked_files() -> list[str]:
     proc = subprocess.run(
         ["git", "ls-files"],
@@ -143,19 +188,19 @@ class TestLocalAIAndDependencyGuard:
             if not pkg_dir.is_dir():
                 continue
             for py_file in pkg_dir.rglob("*.py"):
-                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            top = alias.name.split(".")[0]
-                            if alias.name in _FORBIDDEN_AI_MODULES or top in _FORBIDDEN_AI_MODULES:
-                                offenders.append(f"{py_file.relative_to(_REPO_ROOT)}: import {alias.name}")
-                    elif isinstance(node, ast.ImportFrom) and node.module:
-                        top = node.module.split(".")[0]
-                        if node.module in _FORBIDDEN_AI_MODULES or top in _FORBIDDEN_AI_MODULES:
-                            offenders.append(f"{py_file.relative_to(_REPO_ROOT)}: from {node.module}")
+                offenders.extend(
+                    _find_forbidden_ai_imports(
+                        py_file.read_text(encoding="utf-8"),
+                        label=str(py_file.relative_to(_REPO_ROOT)),
+                    )
+                )
 
         assert offenders == [], f"Forbidden external AI imports found: {offenders}"
+        assert len(_find_forbidden_ai_imports("import google.genai")) == 1
+        assert len(_find_forbidden_ai_imports("import google.generativeai.types")) == 1
+        assert len(_find_forbidden_ai_imports("from google import genai")) == 1
+        assert len(_find_forbidden_ai_imports("from openai.types import ChatCompletion")) == 1
+        assert _find_forbidden_ai_imports("import google.protobuf\nfrom google import auth") == []
 
     def test_ollama_cloud_guard_and_proxy_isolation(self):
         for bad_model in ("kimi-k3:cloud", "gpt-4o", "claude-3-5-sonnet", "gemini-2.5-pro"):
@@ -222,12 +267,17 @@ class TestSanitizationAndReadOnlyBoundaries:
             assert_no_pii("Contact 01012345678 for order")
 
     def test_dashboard_and_analytics_stay_read_only_and_strip_export_pii(self):
-        # Dashboard pages must never reference raw/staging schemas in SQL strings
+        # Dashboard & analytics modules must never reference raw/staging schemas in SQL strings
         for page_dir in (_REPO_ROOT / "dashboard", _REPO_ROOT / "analytics"):
             for py_file in page_dir.rglob("*.py"):
                 body = py_file.read_text(encoding="utf-8")
-                assert '"raw".' not in body and "'raw'." not in body, f"{py_file} queries raw schema"
-                assert '"staging".' not in body and "'staging'." not in body, f"{py_file} queries staging schema"
+                hits = _find_forbidden_schema_refs(body)
+                assert hits == [], f"{py_file} references forbidden schema(s): {hits}"
+
+        assert len(_find_forbidden_schema_refs("q = 'SELECT * FROM raw.invoices'")) == 1
+        assert len(_find_forbidden_schema_refs('q = \'SELECT * FROM "staging" . customers\'')) == 1
+        assert len(_find_forbidden_schema_refs('q = "JOIN staging.products ON true"')) == 1
+        assert _find_forbidden_schema_refs('q = \'SELECT * FROM "analytics".dim_customers\'') == []
 
         df = pd.DataFrame(
             [
