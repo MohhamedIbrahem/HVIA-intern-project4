@@ -1,0 +1,41 @@
+/* HVIA Project 4 — Amira Al Sebou Shared BI Styles
+   Kept minimal and additive on top of native Streamlit theming (.streamlit/config.toml). */
+
+:root {
+  --hvia-primary: #0f4c81;
+  --hvia-accent: #0284c7;
+  --hvia-success: #0e9f6e;
+  --hvia-warning: #d97706;
+  --hvia-danger: #dc2626;
+  --hvia-muted: #475569;
+  --hvia-radius: 8px;
+}
+
+.hvia-rtl {
+  direction: rtl;
+  unicode-bidi: plaintext;
+  text-align: right;
+  font-family: "Cairo", "Segoe UI", Tahoma, sans-serif;
+}
+
+.hvia-bilingual {
+  unicode-bidi: plaintext;
+  line-height: 1.45;
+}
+
+.hvia-section-subtitle {
+  color: var(--hvia-muted);
+  font-size: 0.92rem;
+  margin-top: -0.35rem;
+  margin-bottom: 0.75rem;
+}
+
+@media (max-width: 768px) {
+  [data-testid="stMetricValue"] {
+    font-size: 1.35rem !important;
+  }
+
+  .hvia-section-subtitle {
+    font-size: 0.85rem;
+  }
+}

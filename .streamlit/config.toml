@@ -1,0 +1,78 @@
+# HVIA Project 4 — Amira Al Sebou Streamlit BI Configuration
+# Follows Streamlit >=1.57 dual light/dark theme schema cleanly.
+
+[server]
+headless = true
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "viewer"
+showErrorDetails = "type"
+
+[theme]
+primaryColor = "#0F4C81"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F6F9"
+textColor = "#0F172A"
+linkColor = "#0F4C81"
+borderColor = "#E2E8F0"
+codeBackgroundColor = "#F1F5F9"
+codeTextColor = "#0F172A"
+font = "Cairo:https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Cairo:https://fonts.googleapis.com/css2?family=Cairo:wght@600;700&display=swap"
+baseFontSize = 14
+baseRadius = "8px"
+buttonRadius = "8px"
+showSidebarBorder = true
+paddingTop = "1.5rem"
+paddingBottom = "2rem"
+redColor = "#DC2626"
+orangeColor = "#D97706"
+yellowColor = "#CA8A04"
+greenColor = "#0E9F6E"
+blueColor = "#0284C7"
+violetColor = "#7C3AED"
+grayColor = "#475569"
+dataframeBorderColor = "#CBD5E1"
+dataframeHeaderBackgroundColor = "#0F4C81"
+dataframeHeaderTextColor = "#FFFFFF"
+chartCategoricalColors = ["#0F4C81", "#0E9F6E", "#D97706", "#DC2626", "#7C3AED", "#0284C7", "#475569"]
+chartSequentialColors = ["#EFF6FF", "#DBEAFE", "#BFDBFE", "#93C5FD", "#60A5FA", "#3B82F6", "#2563EB", "#1D4ED8", "#1E40AF", "#0F4C81"]
+chartDivergingColors = ["#991B1B", "#DC2626", "#EF4444", "#FCA5A5", "#FEE2E2", "#D1FAE5", "#6EE7B7", "#34D399", "#059669", "#065F46"]
+
+[theme.sidebar]
+backgroundColor = "#0F172A"
+secondaryBackgroundColor = "#1E293B"
+textColor = "#F8FAFC"
+linkColor = "#93C5FD"
+borderColor = "#334155"
+primaryColor = "#38BDF8"
+codeBackgroundColor = "#1E293B"
+codeTextColor = "#F8FAFC"
+
+[theme.dark]
+primaryColor = "#38BDF8"
+backgroundColor = "#0B1120"
+secondaryBackgroundColor = "#111827"
+textColor = "#F1F5F9"
+linkColor = "#7DD3FC"
+borderColor = "#1E293B"
+codeBackgroundColor = "#1E293B"
+codeTextColor = "#F1F5F9"
+dataframeBorderColor = "#334155"
+dataframeHeaderBackgroundColor = "#1E293B"
+dataframeHeaderTextColor = "#F8FAFC"
+chartCategoricalColors = ["#38BDF8", "#34D399", "#FBBF24", "#F87171", "#A78BFA", "#60A5FA", "#94A3B8"]
+
+[theme.dark.sidebar]
+backgroundColor = "#090D16"
+secondaryBackgroundColor = "#111827"
+textColor = "#F8FAFC"
+linkColor = "#7DD3FC"
+borderColor = "#1E293B"
+primaryColor = "#38BDF8"
+codeBackgroundColor = "#111827"
+codeTextColor = "#F8FAFC"
