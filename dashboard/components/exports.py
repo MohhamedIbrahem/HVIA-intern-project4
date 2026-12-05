@@ -65,26 +65,31 @@ def sanitize_export_dataframe(
     sanitize_formulas: bool = True,
     drop_pii_columns: bool = True,
 ) -> pd.DataFrame:
-    """Drop blocked PII columns and sanitize formula triggers without mutating caller DataFrame."""
+    """Drop blocked PII columns and sanitize formula triggers positionally (duplicate-safe)."""
     if df is None:
         return pd.DataFrame()
-    out = df.copy()
-    if drop_pii_columns and not out.empty or drop_pii_columns and len(out.columns) > 0:
-        keep_cols = [c for c in out.columns if str(c).strip().lower() not in PII_EXPORT_BLOCKLIST]
-        out = out.loc[:, keep_cols]
+    keep_positions = [
+        idx
+        for idx, col in enumerate(df.columns)
+        if not drop_pii_columns or str(col).strip().lower() not in PII_EXPORT_BLOCKLIST
+    ]
+    if not keep_positions:
+        return pd.DataFrame(index=df.index).reset_index(drop=True)
 
-    for col in out.columns:
-        series = out[col]
-        # Convert tz-aware datetimes cleanly for Excel compatibility
+    series_list: list[pd.Series] = []
+    for pos in keep_positions:
+        series = df.iloc[:, pos].copy()
         if isinstance(series.dtype, pd.DatetimeTZDtype):
-            out[col] = series.dt.tz_convert("UTC").dt.tz_localize(None)
+            series = series.dt.tz_convert("UTC").dt.tz_localize(None)
         elif sanitize_formulas and (
             pd.api.types.is_string_dtype(series) or series.dtype == object
         ):
-            out[col] = series.map(
+            series = series.map(
                 lambda v: sanitize_formula_text(v) if isinstance(v, str) else v
             )
-    return out
+        series_list.append(series)
+
+    return pd.concat(series_list, axis=1)
 
 
 def dataframe_to_csv_bytes(
@@ -100,6 +105,8 @@ def dataframe_to_csv_bytes(
         sanitize_formulas=sanitize_formulas,
         drop_pii_columns=drop_pii_columns,
     )
+    if sanitize_formulas and len(clean_df.columns) > 0:
+        clean_df.columns = [sanitize_formula_text(str(c)) for c in clean_df.columns]
     encoding = "utf-8-sig" if include_bom else "utf-8"
     return clean_df.to_csv(index=False).encode(encoding)
 
@@ -117,7 +124,7 @@ def _safe_sheet_title(raw_name: str, existing: set[str]) -> str:
     return candidate
 
 
-def _excel_cell_value(val: Any) -> Any:
+def _excel_cell_value(val: Any, *, sanitize_formulas: bool = True) -> Any:
     if val is None:
         return None
     if isinstance(val, Decimal):
@@ -128,11 +135,12 @@ def _excel_cell_value(val: Any) -> Any:
     except (TypeError, ValueError):
         pass
     if isinstance(val, pd.Timestamp):
-        dt = val.to_pydatetime()
-        return dt.replace(tzinfo=None) if dt.tzinfo else dt
+        if val.tzinfo is not None:
+            return val.tz_convert("UTC").tz_localize(None).to_pydatetime()
+        return val.to_pydatetime()
     if isinstance(val, datetime) and val.tzinfo is not None:
         return val.astimezone(UTC).replace(tzinfo=None)
-    return sanitize_formula_text(val)
+    return sanitize_formula_text(val) if sanitize_formulas else val
 
 
 def _write_dataframe_sheet(
@@ -140,6 +148,7 @@ def _write_dataframe_sheet(
     df: pd.DataFrame,
     *,
     rtl: bool = False,
+    sanitize_formulas: bool = True,
 ) -> None:
     if rtl:
         ws.views.sheetView[0].rightToLeft = True
@@ -148,7 +157,7 @@ def _write_dataframe_sheet(
         ws.append(["No data available"])
         return
 
-    ws.append([sanitize_formula_text(h) for h in headers])
+    ws.append([sanitize_formula_text(h) if sanitize_formulas else h for h in headers])
     for col_idx in range(1, len(headers) + 1):
         cell = ws.cell(row=1, column=col_idx)
         cell.fill = _HEADER_FILL
@@ -157,7 +166,7 @@ def _write_dataframe_sheet(
     ws.freeze_panes = "A2"
 
     for row in df.itertuples(index=False, name=None):
-        ws.append([_excel_cell_value(v) for v in row])
+        ws.append([_excel_cell_value(v, sanitize_formulas=sanitize_formulas) for v in row])
 
     for col_idx, header in enumerate(headers, 1):
         max_len = len(header)
@@ -196,7 +205,7 @@ def dataframes_to_excel_bytes(
             first_sheet = False
         else:
             ws = wb.create_sheet(title=title)
-        _write_dataframe_sheet(ws, clean_df, rtl=rtl)
+        _write_dataframe_sheet(ws, clean_df, rtl=rtl, sanitize_formulas=sanitize_formulas)
 
     meta_rows = [
         {"field": "exported_at_utc", "value": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")},
@@ -207,14 +216,21 @@ def dataframes_to_excel_bytes(
             key_norm = str(k).strip().lower()
             if any(bad in key_norm for bad in ("password", "secret", "dsn", "token", "url")):
                 continue
+            field_text = str(k)
+            val_text = "" if v is None else str(v)
             meta_rows.append(
                 {
-                    "field": sanitize_formula_text(str(k)),
-                    "value": sanitize_formula_text("" if v is None else str(v)),
+                    "field": sanitize_formula_text(field_text) if sanitize_formulas else field_text,
+                    "value": sanitize_formula_text(val_text) if sanitize_formulas else val_text,
                 }
             )
     meta_ws = wb.create_sheet(title=_safe_sheet_title("Metadata", used_names))
-    _write_dataframe_sheet(meta_ws, pd.DataFrame(meta_rows), rtl=False)
+    _write_dataframe_sheet(
+        meta_ws,
+        pd.DataFrame(meta_rows),
+        rtl=False,
+        sanitize_formulas=sanitize_formulas,
+    )
 
     buf = io.BytesIO()
     wb.save(buf)

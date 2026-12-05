@@ -25,6 +25,7 @@ from streamlit.testing.v1 import AppTest
 
 from dashboard.components import (
     DashboardFilterState,
+    SalesRepOption,
     apply_filter_to_dataframe,
     bilingual_label,
     build_bar_chart,
@@ -162,6 +163,23 @@ class TestChartBuildersAndThemeUnit:
         assert len(parsed["theme"]["chartSequentialColors"]) == 10
         assert len(parsed["theme"]["chartDivergingColors"]) == 10
 
+        # Decimal y-values remain numeric in bar charts (not converted to categories)
+        df_dec = pd.DataFrame(
+            [
+                {"branch": "Cairo", "net_sales": Decimal("100.50")},
+                {"branch": "Giza", "net_sales": Decimal("25.00")},
+            ]
+        )
+        bar_dec = build_bar_chart(df_dec, x="branch", y="net_sales")
+        assert all(isinstance(v, (int, float)) for v in bar_dec.data[0].y)
+
+        # Heatmap retains full precision until texttemplate formatting
+        df_prec = pd.DataFrame(
+            [{"col": "A", "row": "R1", "val": 0.0049}]
+        )
+        heat_prec = build_heatmap_chart(df_prec, x="col", y="row", z="val", text_fmt=".3f")
+        assert heat_prec.data[0].text[0][0] == pytest.approx(0.0049)
+
 
 class TestFiltersAndExportsUnit:
     """Verify persistent filter slicing, zero-ID safety, PII drop, and CSV/Excel exports."""
@@ -176,6 +194,13 @@ class TestFiltersAndExportsUnit:
         assert resolve_multiselect_ids([], label_map) is None
         assert resolve_multiselect_ids(["Main (#0)", "Giza (#2)"], label_map) is None
         assert resolve_multiselect_ids(["Main (#0)"], label_map) == (0,)
+        assert resolve_multiselect_ids(["Stale (#99)"], label_map) == ()
+        assert resolve_multiselect_ids(["Solo (#7)"], {"Solo (#7)": 7}) == (7,)
+
+        rep_a = SalesRepOption(sales_person_id=10, label_text="Ahmed")
+        rep_b = SalesRepOption(sales_person_id=20, label_text="Ahmed")
+        assert rep_a.label != rep_b.label
+        assert "#10" in rep_a.label and "#20" in rep_b.label
 
         df = pd.DataFrame(
             [
@@ -241,6 +266,29 @@ class TestFiltersAndExportsUnit:
         ]
         assert any("branch=Cairo" in r for r in meta_vals)
         assert not any("secret" in r or "password" in r.lower() for r in meta_vals)
+
+        # Positional duplicate-column handling, CSV header formula escaping, UTC Timestamp, sanitize_formulas=False
+        dup_df = pd.DataFrame([[10, 20]], columns=["amount", "amount"])
+        dup_csv = dataframe_to_csv_bytes(dup_df).decode("utf-8-sig")
+        assert "amount,amount" in dup_csv
+
+        hdr_df = pd.DataFrame([{"=1+1": "val"}])
+        hdr_csv = dataframe_to_csv_bytes(hdr_df).decode("utf-8-sig")
+        assert "'=1+1" in hdr_csv
+
+        tz_df = pd.DataFrame(
+            {
+                "aware_obj": pd.Series(
+                    [pd.Timestamp("2026-02-01 10:00:00+02:00")],
+                    dtype=object,
+                ),
+                "formula": ["=1+1"],
+            }
+        )
+        raw_xlsx = dataframes_to_excel_bytes({"Calc": tz_df}, sanitize_formulas=False)
+        wb_raw = openpyxl.load_workbook(io.BytesIO(raw_xlsx))
+        assert wb_raw["Calc"].cell(row=2, column=1).value == datetime(2026, 2, 1, 8, 0)
+        assert wb_raw["Calc"].cell(row=2, column=2).value == "=1+1"
 
 
 class TestDashboardComponentsAppTest:

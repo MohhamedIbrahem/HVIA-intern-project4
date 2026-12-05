@@ -20,7 +20,7 @@ numpy>=1.26.4,<2.3             # Numerical computing (compatible with ML/TS stac
 scipy>=1.13.0                  # Statistical tests & outlier analysis
 
 # --- Interactive BI Dashboards & Visualization ---
-streamlit>=1.40.0              # Multi-page interactive BI web applications
+streamlit>=1.57.0              # Multi-page interactive BI web applications
 plotly>=5.24.1                 # Interactive charts with RTL/Arabic label support
 matplotlib>=3.9.2              # Static charts & diagnostic plots
 seaborn>=0.13.2                # Statistical data visualization

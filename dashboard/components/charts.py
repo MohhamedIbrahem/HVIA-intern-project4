@@ -179,7 +179,13 @@ def build_bar_chart(
         return make_empty_figure(title=title, message=empty_message, height=height)
 
     assert df is not None
-    clean_df = _normalize_label_columns(df, [x, y] + ([color] if color else []))
+    label_cols = [y if orientation == "h" else x]
+    if color:
+        label_cols.append(color)
+    val_col = x if orientation == "h" else y
+    clean_df = _normalize_label_columns(df, label_cols)
+    if clean_df[val_col].dtype == object:
+        clean_df[val_col] = pd.to_numeric(clean_df[val_col], errors="coerce")
     fig = px.bar(
         clean_df,
         x=x,
@@ -316,7 +322,7 @@ def build_heatmap_chart(
             colorscale=colorscale,
             zmin=zmin,
             zmax=zmax,
-            text=piv.round(2).fillna("").to_numpy(),
+            text=piv.astype(object).where(piv.notna(), "").to_numpy(),
             texttemplate=f"%{{text:{text_fmt}}}" if text_fmt else "%{text}",
             hoverongaps=False,
         )

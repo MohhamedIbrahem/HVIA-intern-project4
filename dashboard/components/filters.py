@@ -118,7 +118,7 @@ class SalesRepOption(BaseModel):
     @property
     def label(self) -> str:
         clean = normalize_arabic_display(self.label_text)
-        return clean or f"Rep #{self.sales_person_id}"
+        return f"{clean} (#{self.sales_person_id})" if clean else f"Rep #{self.sales_person_id}"
 
 
 def resolve_multiselect_ids(
@@ -126,32 +126,46 @@ def resolve_multiselect_ids(
     label_to_id: Mapping[str, int],
 ) -> tuple[int, ...] | None:
     """
-    Convert multiselect labels into an ID filter tuple (`None` = All, when empty or all chosen).
+    Convert multiselect labels into an ID filter tuple (`None` = All, when empty or all multi-options chosen).
     """
-    if not selected_labels or not label_to_id or len(selected_labels) >= len(label_to_id):
+    if not selected_labels:
         return None
+    if not label_to_id:
+        return ()
     seen: list[int] = []
     for lbl in selected_labels:
         if lbl in label_to_id:
             val = int(label_to_id[lbl])
             if val not in seen:
                 seen.append(val)
-    return tuple(seen) if seen else None
+    if not seen:
+        return ()
+    all_ids = set(label_to_id.values())
+    if len(all_ids) > 1 and set(seen) == all_ids:
+        return None
+    return tuple(seen)
 
 
 def resolve_multiselect_strings(
     selected_values: Sequence[str],
     all_values: Sequence[str],
 ) -> tuple[str, ...] | None:
-    """Convert multiselect strings into a tuple (`None` = All, when empty or all chosen)."""
-    if not selected_values or not all_values or len(selected_values) >= len(all_values):
+    """Convert multiselect strings into a tuple (`None` = All, when empty or all multi-options chosen)."""
+    if not selected_values:
         return None
+    valid_set = {s for v in all_values if (s := str(v).strip())}
+    if not valid_set:
+        return ()
     clean: list[str] = []
     for v in selected_values:
         s = str(v).strip()
-        if s and s not in clean:
+        if s in valid_set and s not in clean:
             clean.append(s)
-    return tuple(clean) if clean else None
+    if not clean:
+        return ()
+    if len(valid_set) > 1 and set(clean) == valid_set:
+        return None
+    return tuple(clean)
 
 
 def apply_filter_to_dataframe(
