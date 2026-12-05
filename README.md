@@ -148,43 +148,65 @@ Ensure the local Ollama service is running and that only local models are config
 ollama list
 ```
 
+### 6. Run ETL Pipeline & Post-Repair Validation
+
+```bash
+# Full ETL (with local Ollama Tier-2 advisor, falling back gracefully if offline)
+python -m etl.pipeline --json-out reports/etl_pipeline_summary.json
+
+# Deterministic ETL bypassing live Ollama timeouts (routes Tier-2 candidates to dq_audit.review_queue)
+python -m etl.pipeline --no-ai --json-out reports/etl_pipeline_summary.json
+
+# Run Pandera (19 contracts) & SQL business-rule validation
+python -m data_quality.validator --json-out reports/data_quality_final_report.json
+```
+
+### 7. Launch the Interactive BI Dashboard
+
+```bash
+streamlit run dashboard/app.py
+```
+
+Open `http://localhost:8501` in a browser to access the **Overview & System Health** landing page plus all 5 analytics apps (`Executive Command`, `Pricing & Profit Lab`, `Customer 360 & Retention`, `Treasury Reconciliation`, and `Forecasting & Anomaly`).
+
+---
+
+## Documentation Suite
+
+| Document | Description |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | 3-schema PostgreSQL architecture, RBAC isolation, local Ollama & async lifecycle design |
+| [docs/schema_documentation.md](docs/schema_documentation.md) | Catalog metadata for all 42 `raw` tables, 5 ENUMs, 70 FKs, 11 `analytics` tables & 7 `dq_audit` tables |
+| [docs/etl_documentation.md](docs/etl_documentation.md) | 6-checkpoint `raw -> staging -> analytics` ETL lineage, margin/treasury transforms & idempotency |
+| [docs/data_quality_report.md](docs/data_quality_report.md) | Validated before/after remediation metrics, scope notes, and zero-regression proof |
+| [docs/testing_and_troubleshooting.md](docs/testing_and_troubleshooting.md) | Offline/integration test commands, coverage gate, security audit & troubleshooting runbook |
+
 ---
 
 ## Running Tests
 
 ```bash
-# Full suite with a hard integration gate (fails if PostgreSQL is down)
+# Offline unit, security & Streamlit AppTest suite (no Docker Postgres required)
+pytest -m "not integration" -v
+
+# Mandatory live PostgreSQL integration gate (fails immediately if hvia_postgres is unhealthy)
 HVIA_REQUIRE_INTEGRATION=1 pytest tests/ -v
 
-# Integration tests only (requires running PostgreSQL container)
-pytest tests/ -v -m integration
+# Security, privacy & credential leakage audit
+pytest tests/test_security_audit.py -v
 
-# Unit tests only
-pytest tests/ -v -m "not integration"
-
-# With coverage
-pytest --cov=. --cov-report=term-missing
+# Coverage gate (>=80%) and Ruff lint
+pytest -m "not integration" --cov=config --cov=db --cov=etl --cov=data_quality --cov=ai --cov=analytics --cov=dashboard --cov-fail-under=80
+ruff check .
 ```
-
-Current suite: **306 tests** (201 unit, 105 integration), covering config/PII security, app-role privileges, public/raw definition and sequence parity, isolated schema sessions, loop-safe async lifecycle, ORM reflection parity, catalog schema inspection, concurrent SQL data profiling, Arabic text/encoding/numeral diagnostics, duplicate/dirty-phone/manual-to-catalog/orphan diagnostics, and cross-table referential, financial arithmetic, completeness, temporal, range, and outlier diagnostics.
 
 ---
 
 ## Project Status
 
-- **Phase 1 (Foundation & Infrastructure):** `COMPLETED` (7/7 tasks — merged to `main` in PR #3 `d7b6a0a`, tagged `phase-1-complete`)
-  - P1-T01 Repository Hygiene — ✅ Done (`a14cc19`)
-  - P1-T02 Docker + Conda — ✅ Done (`8fee081`)
-  - P1-T03 Settings & Logging — ✅ Done (`8fee081` + `9fba125` + `b4c1063`)
-  - P1-T04 SQL Restore & Immutable `raw` Schema — ✅ Done (`f0a2078` + `9fba125` + `b4c1063`; `raw_owner`/`hvia_app` role split, sequence isolation, 84 `ENABLE ALWAYS` triggers, `--ensure-raw`/`--verify-only`)
-  - P1-T05 Database Connection Pool & Async Engine — ✅ Done (`e290431` + `9fba125`; admin and app-role engines, loop-safe async pools)
-  - P1-T06 42-Table ORM Models & Query Helpers (`db/models.py`, `db/queries.py`) — ✅ Done (`99bc738` + `b4c1063`)
-  - P1-T07 Test Infrastructure, Synthetic Factories & Mock Ollama (`tests/conftest.py`, `tests/fixtures/`) — ✅ Done (`b2bf2ba` + `9fba125` + `b4c1063`)
-- **Phase 2 (Data Profiling & Quality Diagnosis):** `IN_PROGRESS` (5/6 tasks — 306/306 tests passing, `ruff` clean)
-  - P2-T01 Schema, Constraint & Relationship Inspector (`db/inspector.py`, `docs/schema_documentation.md`) — ✅ Done (merged to `main` in PR #4 `ae7366f`)
-  - P2-T02 Concurrent Automated Data Profiler (`data_quality/profiler.py`, `reports/data_profile.{json,md}`) — ✅ Done (merged to `main` in PR #5 `34480bd`)
-  - P2-T03 Arabic Text & Encoding Diagnostics (`data_quality/rules/arabic_text.py`, `reports/dq_arabic_text.{json,md}`) — ✅ Done (merged to `main` in PR #6 `358c653`)
-  - P2-T04 Duplicate, Fuzzy Match & Dirty Identifier Diagnostics (`data_quality/rules/duplicates.py`, `reports/dq_duplicates.{json,md}`) — ✅ Done (merged to `main` in PR #7 `4bbfde4`)
-  - P2-T05 Cross-Table Referential, Financial, Completeness & Outlier Audit (`data_quality/rules/{referential,completeness,outliers}.py`, `reports/dq_{referential,completeness,outliers}.{json,md}`) — ✅ Done (`feature/p2-t05-audit-rules`)
-  - `P2-T06` Pre-Repair Data Quality Diagnoser & Baseline Report is next
-- **Phase 3–6:** Pending — See implementation plan.
+- **Phase 1 (Foundation & Infrastructure):** `COMPLETED` (7/7 tasks — `PR #3` `d7b6a0a`, tagged `phase-1-complete`)
+- **Phase 2 (Data Profiling & Quality Diagnosis):** `COMPLETED` (6/6 tasks — `PR #4`–`#9`, baseline DQ reports generated)
+- **Phase 3 (AI Engine, Automated Repair & ETL):** `COMPLETED` (7/7 tasks — `PR #11`–`#17`; `raw -> staging -> analytics` idempotent ETL loading 4,548 analytics rows, 19/19 Pandera contracts & 8/8 SQL rules passed)
+- **Phase 4 (Analytics & ML Engines):** `COMPLETED` (6/6 tasks — `PR #18`, `#21`–`#23`; KPIs, pricing, RFM/retention, treasury reconciliation, walk-forward forecasting & ensemble anomaly detection)
+- **Phase 5 (Interactive BI Dashboards):** `COMPLETED` (7/7 tasks — `PR #24`–`#27`; shared Arabic/RTL UI kit, 5 BI apps, unified `dashboard/app.py`, persistent cross-page filters, and error boundaries)
+- **Phase 6 (QA, Security & Documentation):** `IN_PROGRESS` (`P6-T01` coverage gate, `P6-T02` security audit, `P6-T03` technical docs suite active on `feature/p6-t01-t02-t03-qa-security-docs`; `P6-T04` Docker Streamlit deployment next)
