@@ -35,7 +35,6 @@ from dashboard.components.data_loaders import (
     fetch_system_health,
     log_and_format_error,
 )
-from dashboard.components.filters import init_filter_session_state
 from dashboard.components.page_helpers import (
     build_dq_comparison_figure,
     build_home_dq_kpi_cards,
@@ -47,8 +46,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
-
-init_filter_session_state()
 
 _APP_CATALOG: tuple[tuple[str, str, str, str, str], ...] = (
     (
@@ -199,10 +196,11 @@ _render_sidebar_health_panel()
 try:
     active_page.run()
 except Exception as exc:  # noqa: BLE001
-    safe_err = log_and_format_error(f"dashboard.page.{active_page.url_path}", exc)
+    log_and_format_error(f"dashboard.page.{active_page.url_path}", exc)
     render_status_badge("Page Execution Error", "error")
     st.error(
-        f"An error interrupted **{active_page.title}**. Navigation remains active so you can switch pages cleanly.\n\n{safe_err}",
+        f"An unexpected error interrupted **{active_page.title}** ({type(exc).__name__}). "
+        "Navigation remains active so you can switch pages or retry.",
         title="Page Error Boundary",
         icon=":material/error:",
     )

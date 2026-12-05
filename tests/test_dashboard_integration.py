@@ -83,12 +83,14 @@ class TestDashboardMultiPageIntegration:
             assert not at.exception
             # Home view displays DQ KPI cards & 5 page_link cards
             assert len(at.metric) == 4
-            assert len(at.page_link) == 5
+            assert len(at.get("page_link")) == 5
             assert any("System Health" in sh.value for sh in at.sidebar.subheader)
 
-            for page_rel in _ALL_PAGE_REL_PATHS:
+            for idx, page_rel in enumerate(_ALL_PAGE_REL_PATHS):
                 at = at.switch_page(page_rel).run()
                 assert not at.exception, f"Navigation failed on {page_rel}: {at.exception}"
+                if idx == 0:
+                    assert at.session_state["hvia_filter_date_range"] == (date(2026, 1, 1), date(2026, 2, 20))
                 assert len(at.metric) >= 4
 
     def test_filter_state_persists_across_pages(self):
@@ -131,6 +133,8 @@ class TestDashboardMultiPageIntegration:
             assert len(at.error) == 1
             assert "Page Error Boundary" in (at.error[0].title or "")
             assert "topsecret99" not in at.error[0].value
+            assert "postgresql" not in at.error[0].value
+            assert "missing" not in at.error[0].value
 
             # App remains alive and can cleanly switch to Customer 360
             at = at.switch_page("pages/3_customer_360.py").run()

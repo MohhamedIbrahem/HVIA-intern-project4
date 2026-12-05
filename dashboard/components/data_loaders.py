@@ -456,7 +456,7 @@ def load_system_health_uncached() -> dict[str, Any]:
     ollama_model = "local"
     try:
         ollama_model = get_settings().ollama_model
-        ollama_ok = bool(OllamaClient().is_available(require_model=True))
+        ollama_ok = bool(OllamaClient(connect_timeout=1.5).is_available(require_model=True))
     except Exception as exc:  # noqa: BLE001
         logger.warning("Ollama health probe failed (%s)", type(exc).__name__)
 
@@ -476,7 +476,7 @@ def load_system_health_uncached() -> dict[str, Any]:
         },
         "etl": {
             "state": etl_state,
-            "label": f"ETL {etl_status}" if dq["etl_report_available"] else "ETL Unknown",
+            "label": f"ETL Last Run: {etl_status}" if dq["etl_report_available"] else "ETL Last Run: Unknown",
         },
         "ollama": {
             "state": "ok" if ollama_ok else "warn",
