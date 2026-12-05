@@ -109,6 +109,21 @@ def normalize_id_tuple(val: Any) -> tuple[int, ...] | None:
     return tuple(seen)
 
 
+def normalize_str_tuple(val: Any) -> tuple[str, ...] | None:
+    """Deduplicate an optional sequence of stripped strings while rejecting bare str/bytes."""
+    if val is None:
+        return None
+    if isinstance(val, (str, bytes)):
+        raise TypeError("String filter sequence must not be a bare string or bytes.")
+    seen: list[str] = []
+    for item in val:
+        if not is_missing_scalar(item):
+            s = str(item).strip()
+            if s and s not in seen:
+                seen.append(s)
+    return tuple(seen)
+
+
 def records_from_input(
     data: Sequence[Mapping[str, Any]] | pd.DataFrame | None,
 ) -> list[dict[str, Any]]:
@@ -130,6 +145,26 @@ def df_from_models(models: Sequence[BaseModel], model_cls: type[BaseModel]) -> p
     return pd.DataFrame([m.model_dump() for m in models], columns=cols)
 
 
+def _assert_session_not_autocommit(active_session: Session) -> None:
+    """Reject AUTOCOMMIT SQLAlchemy or DBAPI sessions when consistent snapshots are required."""
+    if not isinstance(active_session, Session):
+        return
+    conn = active_session.connection()
+    get_iso = getattr(conn, "get_isolation_level", None)
+    conn_iso = get_iso() if callable(get_iso) else None
+    if isinstance(conn_iso, str) and conn_iso.strip().upper() == "AUTOCOMMIT":
+        raise ValueError(
+            "Caller transaction cannot run in AUTOCOMMIT mode for consistent snapshots."
+        )
+    raw_conn = getattr(conn, "connection", None)
+    driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
+    if getattr(driver_conn, "autocommit", None) is True:
+        raise ValueError(
+            "Caller DBAPI connection has autocommit=True and cannot "
+            "hold a single consistent snapshot."
+        )
+
+
 def execute_in_readonly_snapshot(
     session: Session | None,
     *,
@@ -140,7 +175,7 @@ def execute_in_readonly_snapshot(
     Execute `fn(active_session)` inside a read-only `REPEATABLE READ` snapshot.
 
     Uses `get_app_session()` when `session is None`, validates non-autocommit
-    consistent snapshot settings on active caller transactions when
+    consistent snapshot settings on caller transactions (both idle and active) when
     `require_consistent_snapshot=True`, and rolls back self-started idle
     transactions in `finally:`.
     """
@@ -169,26 +204,22 @@ def execute_in_readonly_snapshot(
         try:
             if not is_active_tx:
                 started_tx = True
+                if session is not None and require_consistent_snapshot:
+                    _assert_session_not_autocommit(active_session)
                 active_session.execute(
                     text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 )
+                if session is not None and require_consistent_snapshot:
+                    _assert_session_not_autocommit(active_session)
+                    if isinstance(active_session, Session):
+                        conn_in_tx = getattr(active_session.connection(), "in_transaction", None)
+                        if callable(conn_in_tx) and not conn_in_tx():
+                            raise ValueError(
+                                "Idle caller session remained outside a transaction after "
+                                "SET TRANSACTION READ ONLY (autocommit)."
+                            )
             elif session is not None and require_consistent_snapshot:
-                if isinstance(active_session, Session):
-                    conn = active_session.connection()
-                    get_iso = getattr(conn, "get_isolation_level", None)
-                    conn_iso = get_iso() if callable(get_iso) else None
-                    if isinstance(conn_iso, str) and conn_iso.strip().upper() == "AUTOCOMMIT":
-                        raise ValueError(
-                            "Active caller transaction cannot run in AUTOCOMMIT mode for "
-                            "consistent snapshots."
-                        )
-                    raw_conn = getattr(conn, "connection", None)
-                    driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
-                    if getattr(driver_conn, "autocommit", None) is True:
-                        raise ValueError(
-                            "Active caller DBAPI connection has autocommit=True and cannot "
-                            "hold a single consistent snapshot."
-                        )
+                _assert_session_not_autocommit(active_session)
                 iso_raw = active_session.execute(text("SHOW transaction_isolation")).scalar()
                 ro_raw = active_session.execute(text("SHOW transaction_read_only")).scalar()
                 iso_norm = str(iso_raw or "").strip().lower()
@@ -276,6 +307,235 @@ def load_customer_and_invoice_tables(
 
     invoices = [dict(r) for r in session.execute(stmt, params).mappings().all()]
     return customers, invoices
+
+
+_SQL_LOAD_DIM_BRANCHES = text(
+    'SELECT branch_id, name, active FROM "analytics".dim_branches ORDER BY branch_id'
+)
+_SQL_LOAD_DIM_DATES = text(
+    'SELECT calendar_date FROM "analytics".dim_dates '
+    'WHERE (CAST(:date_from AS DATE) IS NULL OR calendar_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR calendar_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY calendar_date'
+)
+_SQL_LOAD_FACT_PAYMENTS_ALL = text(
+    'SELECT payment_id, invoice_id, branch_id, amount, method, has_proof, '
+    'is_valid_order, cairo_date '
+    'FROM "analytics".fact_payments '
+    'WHERE (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY payment_id'
+)
+_SQL_LOAD_FACT_PAYMENTS_BY_BRANCH = text(
+    'SELECT payment_id, invoice_id, branch_id, amount, method, has_proof, '
+    'is_valid_order, cairo_date '
+    'FROM "analytics".fact_payments '
+    'WHERE branch_id = ANY(CAST(:branch_ids AS INTEGER[])) '
+    'AND (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY payment_id'
+)
+_SQL_LOAD_FACT_TREASURY_ALL = text(
+    'SELECT movement_key, source_table, source_pk, branch_id, method, direction, '
+    'amount, signed_amount, transaction_type, invoice_id, partner_id, cairo_date '
+    'FROM "analytics".fact_treasury_movements '
+    'WHERE (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY movement_key'
+)
+_SQL_LOAD_FACT_TREASURY_BY_BRANCH = text(
+    'SELECT movement_key, source_table, source_pk, branch_id, method, direction, '
+    'amount, signed_amount, transaction_type, invoice_id, partner_id, cairo_date '
+    'FROM "analytics".fact_treasury_movements '
+    'WHERE branch_id = ANY(CAST(:branch_ids AS INTEGER[])) '
+    'AND (CAST(:date_from AS DATE) IS NULL OR cairo_date >= CAST(:date_from AS DATE)) '
+    'AND (CAST(:effective_to AS DATE) IS NULL OR cairo_date <= CAST(:effective_to AS DATE)) '
+    'ORDER BY movement_key'
+)
+_SQL_LOAD_FACT_INVOICE_PARENTS = text(
+    'SELECT invoice_id, branch_id, status, is_draft, is_valid_order '
+    'FROM "analytics".fact_invoices '
+    'WHERE invoice_id = ANY(CAST(:inv_ids AS INTEGER[])) '
+    'ORDER BY invoice_id'
+)
+_SQL_LOAD_FACT_PAYMENTS_FOR_INVOICES = text(
+    'SELECT payment_id, invoice_id, branch_id, amount, method, has_proof, '
+    'is_valid_order, cairo_date '
+    'FROM "analytics".fact_payments '
+    'WHERE invoice_id = ANY(CAST(:inv_ids AS INTEGER[])) '
+    'ORDER BY payment_id'
+)
+_SQL_LOAD_FACT_REFUNDS_FOR_INVOICES = text(
+    'SELECT movement_key, source_table, source_pk, branch_id, method, direction, '
+    'amount, signed_amount, transaction_type, invoice_id, partner_id, cairo_date '
+    'FROM "analytics".fact_treasury_movements '
+    "WHERE source_table = 'refunds' "
+    'AND invoice_id = ANY(CAST(:inv_ids AS INTEGER[])) '
+    'ORDER BY movement_key'
+)
+
+
+def _load_missing_parent_invoices(
+    session: Session,
+    invoices: Sequence[Mapping[str, Any]],
+    *row_collections: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Fetch minimal parent metadata only for referenced `invoice_id`s missing from `invoices`."""
+    loaded_ids = {
+        iid
+        for inv in invoices
+        if (iid := to_optional_int(inv.get("invoice_id"))) is not None
+    }
+    missing_ids = sorted(
+        {
+            iid
+            for coll in row_collections
+            for row in coll
+            if (iid := to_optional_int(row.get("invoice_id"))) is not None
+            and iid not in loaded_ids
+        }
+    )
+    if not missing_ids:
+        return []
+    return [
+        dict(r)
+        for r in session.execute(_SQL_LOAD_FACT_INVOICE_PARENTS, {"inv_ids": missing_ids})
+        .mappings()
+        .all()
+    ]
+
+
+def load_treasury_tables(
+    session: Session,
+    analytics_schema: str,
+    *,
+    date_from: date | None = None,
+    effective_to: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """
+    Load strictly non-PII `dim_branches`, `fact_invoices`, `fact_payments`, and
+    `fact_treasury_movements`, plus referenced cross-window parent invoices and full
+    payment/refund rows for scoped invoices when date or branch filters are active.
+    """
+    safe = validate_analytics_schema(analytics_schema)
+    _ = quote_ident(safe)
+    branches = [dict(r) for r in session.execute(_SQL_LOAD_DIM_BRANCHES).mappings().all()]
+    if branch_ids is not None and len(branch_ids) == 0:
+        return branches, [], [], [], [], [], []
+
+    params: dict[str, Any] = {"date_from": date_from, "effective_to": effective_to}
+    if branch_ids is not None:
+        params["branch_ids"] = list(branch_ids)
+        inv_stmt = _SQL_LOAD_FACT_INVOICES_BY_BRANCH
+        pay_stmt = _SQL_LOAD_FACT_PAYMENTS_BY_BRANCH
+        trs_stmt = _SQL_LOAD_FACT_TREASURY_BY_BRANCH
+    else:
+        inv_stmt = _SQL_LOAD_FACT_INVOICES_ALL_BRANCHES
+        pay_stmt = _SQL_LOAD_FACT_PAYMENTS_ALL
+        trs_stmt = _SQL_LOAD_FACT_TREASURY_ALL
+
+    invoices = [dict(r) for r in session.execute(inv_stmt, params).mappings().all()]
+    payments = [dict(r) for r in session.execute(pay_stmt, params).mappings().all()]
+    movements = [dict(r) for r in session.execute(trs_stmt, params).mappings().all()]
+    if date_from is not None or effective_to is not None or branch_ids is not None:
+        parent_invoices = _load_missing_parent_invoices(
+            session,
+            invoices,
+            payments,
+            [m for m in movements if m.get("source_table") in {"payments", "refunds"}],
+        )
+        inv_ids = [
+            int(inv["invoice_id"]) for inv in invoices if inv.get("invoice_id") is not None
+        ]
+        if inv_ids:
+            recon_payments = [
+                dict(r)
+                for r in session.execute(
+                    _SQL_LOAD_FACT_PAYMENTS_FOR_INVOICES,
+                    {"inv_ids": inv_ids},
+                )
+                .mappings()
+                .all()
+            ]
+            recon_refunds = [
+                dict(r)
+                for r in session.execute(
+                    _SQL_LOAD_FACT_REFUNDS_FOR_INVOICES,
+                    {"inv_ids": inv_ids},
+                )
+                .mappings()
+                .all()
+            ]
+        else:
+            recon_payments = []
+            recon_refunds = []
+    else:
+        parent_invoices = invoices
+        recon_payments = payments
+        recon_refunds = [m for m in movements if m.get("source_table") == "refunds"]
+    return (
+        branches,
+        invoices,
+        payments,
+        movements,
+        parent_invoices,
+        recon_payments,
+        recon_refunds,
+    )
+
+
+def load_time_series_tables(
+    session: Session,
+    analytics_schema: str,
+    *,
+    date_from: date | None = None,
+    effective_to: date | None = None,
+    branch_ids: tuple[int, ...] | None = None,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """
+    Load non-PII `dim_dates`, `fact_invoices`, and `fact_treasury_movements` for
+    forecasting/anomaly, plus referenced cross-window parent invoices when filtered.
+    """
+    safe = validate_analytics_schema(analytics_schema)
+    _ = quote_ident(safe)
+    params: dict[str, Any] = {"date_from": date_from, "effective_to": effective_to}
+    cal_dates = [dict(r) for r in session.execute(_SQL_LOAD_DIM_DATES, params).mappings().all()]
+    if branch_ids is not None and len(branch_ids) == 0:
+        return cal_dates, [], [], []
+
+    if branch_ids is not None:
+        params["branch_ids"] = list(branch_ids)
+        inv_stmt = _SQL_LOAD_FACT_INVOICES_BY_BRANCH
+        trs_stmt = _SQL_LOAD_FACT_TREASURY_BY_BRANCH
+    else:
+        inv_stmt = _SQL_LOAD_FACT_INVOICES_ALL_BRANCHES
+        trs_stmt = _SQL_LOAD_FACT_TREASURY_ALL
+
+    invoices = [dict(r) for r in session.execute(inv_stmt, params).mappings().all()]
+    movements = [dict(r) for r in session.execute(trs_stmt, params).mappings().all()]
+    if date_from is not None or effective_to is not None or branch_ids is not None:
+        parent_invoices = _load_missing_parent_invoices(
+            session,
+            invoices,
+            [m for m in movements if m.get("source_table") in (None, "", "refunds")],
+        )
+    else:
+        parent_invoices = invoices
+    return cal_dates, invoices, movements, parent_invoices
 
 
 def normalize_customer_metadata(
