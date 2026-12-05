@@ -9,6 +9,7 @@ compatible with Phase 4 analytics modules (`analytics/kpis.py`, `pricing.py`,
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from typing import Any
@@ -33,6 +34,24 @@ _KEY_BRANCHES = "hvia_filter_branches"
 _KEY_SALES_REPS = "hvia_filter_sales_reps"
 _KEY_METHODS = "hvia_filter_methods"
 _KEY_INCLUDE_CANCELLED = "hvia_filter_include_cancelled"
+
+_PERSIST_DATE_RANGE = "_hvia_persist_date_range"
+_PERSIST_BRANCHES = "_hvia_persist_branches"
+_PERSIST_SALES_REPS = "_hvia_persist_sales_reps"
+_PERSIST_METHODS = "_hvia_persist_methods"
+_PERSIST_INCLUDE_CANCELLED = "_hvia_persist_include_cancelled"
+_PERSIST_LAST_PAGE = "_hvia_persist_last_page"
+
+_HAS_PERSIST_STATE: bool = "persist_state" in inspect.signature(st.multiselect).parameters
+_PERSIST_KWARG: dict[str, Any] = {"persist_state": "session"} if _HAS_PERSIST_STATE else {}
+
+_FILTER_PERSIST_PAIRS: tuple[tuple[str, str], ...] = (
+    (_KEY_DATE_RANGE, _PERSIST_DATE_RANGE),
+    (_KEY_BRANCHES, _PERSIST_BRANCHES),
+    (_KEY_SALES_REPS, _PERSIST_SALES_REPS),
+    (_KEY_METHODS, _PERSIST_METHODS),
+    (_KEY_INCLUDE_CANCELLED, _PERSIST_INCLUDE_CANCELLED),
+)
 
 
 class DashboardFilterState(BaseModel):
@@ -245,33 +264,50 @@ def init_filter_session_state(
     default_date_from: date | None = None,
     default_date_to: date | None = None,
 ) -> None:
-    """Initialize sidebar filter keys once in `st.session_state`."""
+    """Initialize and rehydrate persistent sidebar filter keys in `st.session_state`."""
     default_range: tuple[date, date] | tuple[()] = (
         (default_date_from, default_date_to)
         if default_date_from is not None and default_date_to is not None
         else ()
     )
-    st.session_state.setdefault(_KEY_DATE_RANGE, default_range)
-    st.session_state.setdefault(_KEY_BRANCHES, [])
-    st.session_state.setdefault(_KEY_SALES_REPS, [])
-    st.session_state.setdefault(_KEY_METHODS, [])
-    st.session_state.setdefault(_KEY_INCLUDE_CANCELLED, False)
+    defaults: dict[str, Any] = {
+        _KEY_DATE_RANGE: default_range,
+        _KEY_BRANCHES: [],
+        _KEY_SALES_REPS: [],
+        _KEY_METHODS: [],
+        _KEY_INCLUDE_CANCELLED: False,
+    }
+    for widget_key, persist_key in _FILTER_PERSIST_PAIRS:
+        if widget_key not in st.session_state:
+            st.session_state[widget_key] = (
+                st.session_state[persist_key]
+                if persist_key in st.session_state
+                else defaults[widget_key]
+            )
+        st.session_state.setdefault(persist_key, st.session_state[widget_key])
 
 
 def reset_filter_state(
     default_date_from: date | None,
     default_date_to: date | None,
 ) -> None:
-    """Restore shared sidebar filter keys in `st.session_state` to their initial defaults."""
-    st.session_state[_KEY_DATE_RANGE] = (
+    """Restore shared sidebar filter keys and persistent backups to their initial defaults."""
+    default_range: tuple[date, date] | tuple[()] = (
         (default_date_from, default_date_to)
         if default_date_from is not None and default_date_to is not None
         else ()
     )
-    st.session_state[_KEY_BRANCHES] = []
-    st.session_state[_KEY_SALES_REPS] = []
-    st.session_state[_KEY_METHODS] = []
-    st.session_state[_KEY_INCLUDE_CANCELLED] = False
+    reset_vals: dict[str, Any] = {
+        _KEY_DATE_RANGE: default_range,
+        _KEY_BRANCHES: [],
+        _KEY_SALES_REPS: [],
+        _KEY_METHODS: [],
+        _KEY_INCLUDE_CANCELLED: False,
+    }
+    for widget_key, persist_key in _FILTER_PERSIST_PAIRS:
+        val = list(reset_vals[widget_key]) if isinstance(reset_vals[widget_key], list) else reset_vals[widget_key]
+        st.session_state[widget_key] = val
+        st.session_state[persist_key] = list(val) if isinstance(val, list) else val
 
 
 _reset_filter_state = reset_filter_state
@@ -299,6 +335,12 @@ def render_sidebar_filters(
         default_date_from=default_date_from or min_date,
         default_date_to=default_date_to or max_date,
     )
+    if st.session_state.get(_PERSIST_LAST_PAGE) != key_prefix:
+        for widget_key, persist_key in _FILTER_PERSIST_PAIRS:
+            if persist_key in st.session_state:
+                persisted = st.session_state[persist_key]
+                st.session_state[widget_key] = list(persisted) if isinstance(persisted, list) else persisted
+        st.session_state[_PERSIST_LAST_PAGE] = key_prefix
 
     branch_map: dict[str, int] = {}
     for br in branches:
@@ -338,6 +380,7 @@ def render_sidebar_filters(
             max_value=max_date,
             key=_KEY_DATE_RANGE,
             help="Filter analytics metrics within this Cairo calendar date range.",
+            **_PERSIST_KWARG,
         )
         date_from, date_to = _parse_date_input(raw_range)
         if date_from is not None and date_to is not None and date_from > date_to:
@@ -348,6 +391,7 @@ def render_sidebar_filters(
             options=list(branch_map),
             placeholder=DEFAULT_BRANCH_LABEL,
             key=_KEY_BRANCHES,
+            **_PERSIST_KWARG,
         )
         branch_ids = resolve_multiselect_ids(selected_branch_labels, branch_map)
 
@@ -358,6 +402,7 @@ def render_sidebar_filters(
                 options=list(rep_map),
                 placeholder="All Sales Reps",
                 key=_KEY_SALES_REPS,
+                **_PERSIST_KWARG,
             )
             sales_person_ids = resolve_multiselect_ids(selected_rep_labels, rep_map)
 
@@ -368,6 +413,7 @@ def render_sidebar_filters(
                 options=clean_methods,
                 placeholder="All Methods",
                 key=_KEY_METHODS,
+                **_PERSIST_KWARG,
             )
             methods = resolve_multiselect_strings(selected_methods, clean_methods)
 
@@ -376,6 +422,7 @@ def render_sidebar_filters(
             include_cancelled = st.toggle(
                 bilingual_label("Include cancelled & draft", "تضمين الملغي والمسودات"),
                 key=_KEY_INCLUDE_CANCELLED,
+                **_PERSIST_KWARG,
             )
 
         st.button(
@@ -386,6 +433,15 @@ def render_sidebar_filters(
             on_click=on_reset or _reset_filter_state,
             args=() if on_reset else (d_start, d_end),
         )
+
+        st.session_state[_PERSIST_DATE_RANGE] = raw_range
+        st.session_state[_PERSIST_BRANCHES] = list(selected_branch_labels)
+        if show_sales_reps and rep_map:
+            st.session_state[_PERSIST_SALES_REPS] = list(selected_rep_labels)
+        if show_methods and clean_methods:
+            st.session_state[_PERSIST_METHODS] = list(selected_methods)
+        if show_include_cancelled:
+            st.session_state[_PERSIST_INCLUDE_CANCELLED] = bool(include_cancelled)
 
     return DashboardFilterState(
         date_from=date_from,
