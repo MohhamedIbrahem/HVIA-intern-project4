@@ -755,7 +755,25 @@ def _inspect_with_session(session: Session, *, schema: str) -> SchemaMetadata:
     return metadata
 
 
-def render_schema_markdown(metadata: SchemaMetadata) -> str:
+def _companion_schema_link(output_path: Path | None) -> str:
+    """Resolve the Markdown link target for `analytics_and_audit_schema.md` relative to `output_path`."""
+    companion = (DEFAULT_MARKDOWN_DOC_PATH.parent / "analytics_and_audit_schema.md").resolve()
+    if output_path is None:
+        return companion.name
+    base_dir = output_path.resolve().parent
+    if base_dir == companion.parent:
+        return companion.name
+    try:
+        return os.path.relpath(companion, base_dir).replace("\\", "/")
+    except ValueError:
+        return companion.as_uri()
+
+
+def render_schema_markdown(
+    metadata: SchemaMetadata,
+    *,
+    output_path: Path | None = None,
+) -> str:
     """Render metadata-only Markdown schema documentation (zero business records)."""
     lines: list[str] = [
         f"# PostgreSQL Schema Documentation (`{metadata.schema_name}`)",
@@ -876,13 +894,14 @@ def render_schema_markdown(metadata: SchemaMetadata) -> str:
                 )
         lines.append("")
 
+    companion_target = _companion_schema_link(output_path)
     lines.extend(
         [
             "---",
             "",
             "## Related Schemas",
             "",
-            "For the populated analytical star schema (`analytics` · 11 tables) and governance audit tables (`dq_audit` · 7 tables), see [analytics_and_audit_schema.md](analytics_and_audit_schema.md).",
+            f"For the populated analytical star schema (`analytics` · 11 tables) and governance audit tables (`dq_audit` · 7 tables), see [analytics_and_audit_schema.md]({companion_target}).",
         ]
     )
 
@@ -924,7 +943,7 @@ def write_schema_markdown(
 ) -> Path:
     """Render and save schema documentation Markdown to `docs/schema_documentation.md`."""
     target = output_path or DEFAULT_MARKDOWN_DOC_PATH
-    atomic_write_text(target, render_schema_markdown(metadata))
+    atomic_write_text(target, render_schema_markdown(metadata, output_path=target))
     logger.info("Wrote schema documentation Markdown -> %s", target)
     return target
 

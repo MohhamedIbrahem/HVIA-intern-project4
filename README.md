@@ -165,15 +165,19 @@ python -m data_quality.validator --json-out reports/data_quality_final_report.js
 
 ### 7. Launch the Interactive BI Dashboard
 
-#### Option A: Full Dockerized Stack (PostgreSQL + Cold-Start Guard + Streamlit)
+#### Option A: Full Dockerized Stack (PostgreSQL + One-Shot Bootstrap + Loopback Streamlit)
 
 ```bash
-# Builds slim dashboard image, verifies raw/analytics/reports idempotently, and launches Streamlit
+# On Linux hosts, prepare writable directories for non-root container UID 10001 if needed:
+# mkdir -p logs reports && chown -R 10001:10001 logs reports
+
+# Builds slim runtime image, runs one-shot admin `bootstrap` (with log/report chown + verification),
+# then starts non-root `dashboard` with read-only `hvia_app` credentials only (bound to 127.0.0.1:8501)
 docker compose up -d
 docker compose ps
 ```
 
-*(Within the `1.916 GiB` Docker VM RAM budget: `postgres` = `512m`, `dashboard` = `768m`, while Ollama stays natively on the Windows host via `http://host.docker.internal:11434`.)*
+*(Within the `1.916 GiB` Docker VM RAM budget: `postgres` = `512m`, `dashboard` = `768m`; `bootstrap` (`512m`) runs before `dashboard` and exits `0`, while Ollama stays natively on the Windows host via `http://host.docker.internal:11434`. Streamlit has no built-in viewer authentication and defaults to `127.0.0.1:8501`; place an authenticated reverse proxy in front of the service if setting `STREAMLIT_BIND_HOST=0.0.0.0`.)*
 
 #### Option B: Local Conda Environment
 

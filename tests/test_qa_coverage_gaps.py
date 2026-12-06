@@ -11,6 +11,7 @@ offline `-m "not integration"` suite comfortably exceeds the >=80% coverage gate
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -42,6 +43,7 @@ from analytics._common import (
     validate_analytics_schema,
 )
 from analytics.kpis import BranchKPI
+from config.settings import Settings
 from dashboard.components.arabic import (
     format_egp,
     html_rtl_span,
@@ -1017,6 +1019,9 @@ class TestDQTransformOutliersAndPipelineUnits:
         )
         schema_md = render_schema_markdown(schema_meta)
         assert "customers" in schema_md and "invoices" in schema_md
+        custom_md = render_schema_markdown(schema_meta, output_path=Path("/tmp/custom_schema.md"))
+        assert "(analytics_and_audit_schema.md)" not in custom_md
+        assert "analytics_and_audit_schema.md)" in custom_md
 
     def test_advisor_fallbacks_and_dashboard_filter_edges(self):
         assert deterministic_payment_fallback("انستا باي") == "instapay"
@@ -1093,36 +1098,106 @@ class TestDQTransformOutliersAndPipelineUnits:
         monkeypatch.setenv("HVIA_TEST_FLAG", "yes")
         assert docker_entry._env_flag("HVIA_TEST_FLAG", default=False) is True
 
+        # App-only settings construct app_database_url without requiring admin password
+        with patch.dict(os.environ, {}, clear=True):
+            app_only_settings = Settings(
+                _env_file=None,
+                POSTGRES_APP_PASSWORD="app_secret_only",
+                OLLAMA_MODEL="qwen3.5:4b",
+                OLLAMA_BASE_URL="http://localhost:11434",
+            )
+            assert app_only_settings.database_url is None
+            assert app_only_settings.app_database_url is not None
+        with (
+            patch.object(db_conn, "get_settings", return_value=app_only_settings),
+            pytest.raises(DatabaseConnectionError, match="app-only mode"),
+        ):
+            db_conn.dispose_engines()
+            db_conn.get_engine()
+
+        # Capped exponential backoff in wait_for_db
+        with (
+            patch.object(db_conn, "health_check", side_effect=[False, False, False, True]),
+            patch("db.connection.time.sleep", return_value=None) as mock_sleep,
+        ):
+            db_conn.wait_for_db(retries=5, backoff_seconds=2.0, max_backoff_seconds=3.0)
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [2.0, 3.0, 3.0]
+
         summary_p = tmp_path / "etl_pipeline_summary.json"
         dq_p = tmp_path / "data_quality_final_report.json"
         summary_p.write_text("{}", encoding="utf-8")
         dq_p.write_text("{}", encoding="utf-8")
 
-        # Fast-path boot when public/raw/analytics + reports all exist
+        verified_restore = {
+            "public_table_count": 42,
+            "raw_table_count": 42,
+            "tables_match": True,
+            "row_counts_match": True,
+            "metadata_match": True,
+            "security_match": True,
+        }
+
+        # Fast-path boot when public/raw/analytics + reports all verified
         with (
-            patch("etl.docker_entrypoint.wait_for_db"),
-            patch("etl.docker_entrypoint._count_schema_tables", side_effect=[42, 42, 11, 11]),
-            patch("etl.docker_entrypoint.app_health_check", return_value=True),
+            patch("etl.docker_entrypoint.wait_for_db", autospec=True),
+            patch("etl.docker_entrypoint._count_schema_tables", side_effect=[42, 11]),
+            patch("etl.docker_entrypoint.verify_restore", autospec=True, return_value=verified_restore),
+            patch("etl.docker_entrypoint.app_health_check", autospec=True, return_value=True),
             patch("etl.docker_entrypoint._analytics_fact_invoices_count", return_value=4548),
         ):
             res = docker_entry.ensure_runtime_bootstrap(summary_json_path=summary_p, dq_json_path=dq_p)
             assert res["etl_executed"] is False
+            assert res["validation_executed"] is False
             assert res["analytics_invoices"] == 4548
 
-        # Missing analytics triggers idempotent ETL + validation export
+        # Populated analytics with missing DQ report uses read-only validation WITHOUT rerunning ETL
+        dq_regen = tmp_path / "regen_dq.json"
+        mock_val_ok = MagicMock(passed=True)
+        mock_val_ok.model_dump_json.return_value = '{"passed":true}'
+        with (
+            patch("etl.docker_entrypoint.wait_for_db", autospec=True),
+            patch("etl.docker_entrypoint._count_schema_tables", side_effect=[42, 11]),
+            patch("etl.docker_entrypoint.verify_restore", autospec=True, return_value=verified_restore),
+            patch("etl.docker_entrypoint.app_health_check", autospec=True, return_value=True),
+            patch("etl.docker_entrypoint._analytics_fact_invoices_count", return_value=4548),
+            patch("etl.docker_entrypoint.run_etl_pipeline", autospec=True) as mock_no_etl,
+            patch("etl.docker_entrypoint.validate_post_repair", autospec=True, return_value=mock_val_ok) as mock_ro_val,
+        ):
+            res_regen = docker_entry.ensure_runtime_bootstrap(summary_json_path=summary_p, dq_json_path=dq_regen)
+            assert res_regen["etl_executed"] is False
+            assert res_regen["validation_executed"] is True
+            mock_no_etl.assert_not_called()
+            mock_ro_val.assert_called_once_with(staging_schema="staging", analytics_schema="analytics")
+            assert dq_regen.is_file()
+
+        # Missing analytics removes stale reports, runs ETL + signature-checked validation, writes on pass
         summary_missing = tmp_path / "new_etl.json"
         dq_missing = tmp_path / "new_dq.json"
-        mock_etl_rep = MagicMock()
+        dq_missing.write_text('{"stale":true}', encoding="utf-8")
+        mock_etl_rep = MagicMock(status="COMPLETED", parity_ok=True, raw_unmodified=True)
         mock_etl_rep.model_dump_json.return_value = '{"status":"COMPLETED"}'
-        mock_val_rep = MagicMock()
-        mock_val_rep.model_dump_json.return_value = '{"passed":true}'
+        mock_val_fail = MagicMock(passed=False)
         with (
-            patch("etl.docker_entrypoint.wait_for_db"),
-            patch("etl.docker_entrypoint._count_schema_tables", side_effect=[42, 42, 0, 11]),
-            patch("etl.docker_entrypoint.app_health_check", return_value=True),
+            patch("etl.docker_entrypoint.wait_for_db", autospec=True),
+            patch("etl.docker_entrypoint._count_schema_tables", side_effect=[42, 0]),
+            patch("etl.docker_entrypoint.verify_restore", autospec=True, return_value=verified_restore),
+            patch("etl.docker_entrypoint.app_health_check", autospec=True, return_value=True),
+            patch("etl.docker_entrypoint._analytics_fact_invoices_count", return_value=0),
+            patch("etl.docker_entrypoint.run_etl_pipeline", autospec=True, return_value=mock_etl_rep),
+            patch("etl.docker_entrypoint.validate_post_repair", autospec=True, return_value=mock_val_fail),
+            pytest.raises(RuntimeError, match="validation failed"),
+        ):
+            docker_entry.ensure_runtime_bootstrap(summary_json_path=summary_missing, dq_json_path=dq_missing)
+        assert not summary_missing.exists() and not dq_missing.exists()
+
+        with (
+            patch("etl.docker_entrypoint.wait_for_db", autospec=True),
+            patch("etl.docker_entrypoint._count_schema_tables", side_effect=[42, 0, 11]),
+            patch("etl.docker_entrypoint.verify_restore", autospec=True, return_value=verified_restore),
+            patch("etl.docker_entrypoint.app_health_check", autospec=True, return_value=True),
             patch("etl.docker_entrypoint._analytics_fact_invoices_count", side_effect=[0, 4548]),
-            patch("etl.docker_entrypoint.run_etl_pipeline", return_value=mock_etl_rep) as mock_run_etl,
-            patch("etl.docker_entrypoint.validate_post_repair", return_value=mock_val_rep) as mock_val,
+            patch("etl.docker_entrypoint.run_etl_pipeline", autospec=True, return_value=mock_etl_rep) as mock_run_etl,
+            patch("etl.docker_entrypoint.validate_post_repair", autospec=True, return_value=mock_val_ok) as mock_val,
         ):
             res2 = docker_entry.ensure_runtime_bootstrap(
                 summary_json_path=summary_missing,
@@ -1130,12 +1205,12 @@ class TestDQTransformOutliersAndPipelineUnits:
             )
             assert res2["etl_executed"] is True
             mock_run_etl.assert_called_once()
-            mock_val.assert_called_once()
+            mock_val.assert_called_once_with(staging_schema="staging", analytics_schema="analytics")
             assert summary_missing.is_file() and dq_missing.is_file()
 
         # Empty public schema without dump raises clear actionable RuntimeError
         with (
-            patch("etl.docker_entrypoint.wait_for_db"),
+            patch("etl.docker_entrypoint.wait_for_db", autospec=True),
             patch("etl.docker_entrypoint._count_schema_tables", return_value=0),
             patch("etl.docker_entrypoint._resolve_dump_candidate", return_value=None),
             pytest.raises(RuntimeError, match="public.*empty"),

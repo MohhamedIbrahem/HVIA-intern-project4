@@ -79,6 +79,10 @@ def get_engine():
     global _engine
     if _engine is None:
         settings = get_settings()
+        if not settings.database_url:
+            raise DatabaseConnectionError(
+                "Admin DATABASE_URL is not configured (runtime is running in app-only mode)."
+            )
         _engine = create_engine(
             settings.database_url,
             pool_size=settings.db_pool_size,
@@ -204,6 +208,10 @@ def _get_async_semaphore() -> asyncio.Semaphore:
 def _create_admin_async_engine() -> AsyncEngine:
     """Create a configured admin AsyncEngine."""
     settings = get_settings()
+    if not settings.async_database_url:
+        raise DatabaseConnectionError(
+            "Admin DATABASE_URL is not configured (runtime is running in app-only mode)."
+        )
     engine = create_async_engine(
         settings.async_database_url,
         pool_size=settings.db_pool_size,
@@ -362,9 +370,10 @@ async def async_app_health_check() -> bool:
 def wait_for_db(
     retries: int = 3,
     backoff_seconds: float = 1.5,
+    max_backoff_seconds: float = 10.0,
 ) -> None:
     """
-    Wait for the database to become available, retrying with exponential backoff.
+    Wait for the database to become available, retrying with capped exponential backoff.
     Raises DatabaseConnectionError if all retries are exhausted.
     """
     for attempt in range(1, retries + 1):
@@ -373,7 +382,7 @@ def wait_for_db(
             return
 
         if attempt < retries:
-            wait = backoff_seconds * (2 ** (attempt - 1))
+            wait = min(max_backoff_seconds, backoff_seconds * (2 ** (attempt - 1)))
             logger.warning(
                 "Database not ready (attempt %d/%d), retrying in %.1fs...",
                 attempt,

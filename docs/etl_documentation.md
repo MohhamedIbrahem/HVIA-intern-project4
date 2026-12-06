@@ -48,8 +48,8 @@ Computed purely from historical unit figures (or catalog prices for `dim_product
 
 ### Unified 6-Source Treasury Bridge (`fact_treasury_movements`)
 Combines all 6 monetary sources using `classify_treasury_direction`:
-- **Inflows (`IN`):** `treasury_additions`, `payments`, positive `partner_transactions` (deposits/contributions) — keeps source `amount` (`signed_amount = amount`).
-- **Outflows (`OUT`):** `refunds`, `expenses`, `supplier_payments`, partner withdrawals/distributions — negates source `amount` (`signed_amount = -amount`) without normalizing its magnitude via `abs()`. Consequently, a negative source `amount` under an outflow category yields `direction="OUT"` with a positive `signed_amount`.
+- **Inflows (`IN`):** `treasury_additions`, `payments`, positive `partner_transactions` (deposits/contributions) — keeps source `amount` quantized to two decimal places (`signed_amount = amount`).
+- **Outflows (`OUT`):** `refunds`, `expenses`, `supplier_payments`, partner withdrawals/distributions — quantizes source `amount` to two decimal places and negates it (`signed_amount = -amount`) without normalizing its magnitude via `abs()`. Consequently, a negative source `amount` under an outflow category yields `direction="OUT"` with a positive `signed_amount`.
 
 ---
 

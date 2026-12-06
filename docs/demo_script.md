@@ -26,7 +26,7 @@
 
 - Open `http://localhost:8501` in the browser (**Overview & System Health**).
 - Point out the persistent **Sidebar System Health Panel**:
-  - `PostgreSQL Connected` via non-superuser `hvia_app` (`amira_readonly` → `"analytics"` only)
+  - `PostgreSQL Connected` via non-superuser `hvia_app` (SELECT granted through `amira_readonly`; dashboard pages read only `"analytics"`)
   - `ETL Last Run: COMPLETED`
   - `Ollama Ready (qwen3.5:4b)` or `Ollama Offline (qwen3.5:4b)` (never any external cloud LLM)
 - Highlight the **4 governance guarantees**:
@@ -80,5 +80,5 @@
 ## Minute 7–8: App 05 — Forecasting, Anomalies & Safe Export
 
 - Navigate to **05 · Forecasting & Anomaly**.
-- Review backtest metrics (`MAE`, `RMSE`, `WMAPE` across Seasonal Naive, ETS, ARIMA) and **95% Prediction Intervals** on active Cairo demand, alongside explainable **IsolationForest + Robust Z-Score** anomaly alerts.
+- Review backtest metrics (`MAE`, `RMSE`, `sMAPE` across Seasonal Naive, ETS, ARIMA) and **95% Prediction Intervals** on active Cairo demand, alongside explainable **IsolationForest + Robust Z-Score** anomaly alerts.
 - Click a **CSV/Excel Export** button on any view and note formula-injection neutralization (`'=` prefixing) + PII column stripping.
