@@ -39,7 +39,7 @@ from data_quality.transform_rules import (
     run_repairs,
 )
 from db.connection import get_session
-from db.inspector import atomic_write_text
+from db.io import atomic_write_text
 from db.queries import validate_schema_name
 from etl.extract import (
     DEFAULT_ETL_SOURCE_TABLES,

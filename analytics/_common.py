@@ -62,6 +62,13 @@ def to_optional_int(val: Any) -> int | None:
     return int(val)
 
 
+def to_optional_str(val: Any) -> str | None:
+    """Convert non-missing scalar to str, preserving None/NA as None."""
+    if is_missing_scalar(val):
+        return None
+    return str(val)
+
+
 def to_optional_date(val: Any) -> date | None:
     """Coerce date/datetime/Timestamp/ISO string cleanly, returning None on NA/blank."""
     if is_missing_scalar(val):

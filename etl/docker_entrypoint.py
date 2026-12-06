@@ -9,17 +9,16 @@ Startup sequence inside Docker:
      (never bypassing `$student_restore_guard$`).
    - If partially populated (`< EXPECTED_TABLE_COUNT`), abort loudly rather than serving
      incomplete data or overwriting existing tables.
-3. Verify `raw` schema completeness, parity, immutability triggers, and `hvia_app` role
-   via `verify_restore()`. If missing or unprotected, apply non-destructive `create_raw_schema()`
-   and re-verify before continuing.
-4. Separate ETL rebuilds from report regeneration:
-   - Run full idempotent `run_etl_pipeline()` + `validate_post_repair(staging_schema=...)` ONLY
-     when `analytics` is missing/empty (`fact_invoices` == 0 or `< 11` tables) or `HVIA_FORCE_ETL=1`.
-     Remove old report JSONs before starting ETL and write outputs only when both ETL and
-     validation pass cleanly.
-   - When `analytics` is already populated, NEVER rerun destructive/offline ETL over existing
-     accepted product matches solely because a report JSON is missing; regenerate
-     `data_quality_final_report.json` via read-only `validate_post_repair(...)` when missing.
+3. Heal missing `raw` tables/grants non-destructively BEFORE running strict `verify_restore()`,
+   then enforce parity, metadata equality, immutability triggers, and `hvia_app` access.
+4. Separate ETL rebuilds from report validation and preserve existing `staging` repairs:
+   - When `analytics` is missing/empty (or `HVIA_FORCE_ETL=1`), clear stale reports first,
+     skip Stage 2 repairs (`skip_repairs=True`) if `staging` is already populated unless
+     `HVIA_FORCE_ETL=1`, validate via `validate_post_repair(staging_schema=...)`, enforce
+     `val_report.passed`, and write both JSON reports atomically.
+   - When `analytics` is already populated, ALWAYS verify current `staging` + `analytics`
+     via read-only `validate_post_repair(staging_schema=...)` (never blindly trusting cached
+     JSON files) and update `data_quality_final_report.json` without overwriting DB data.
 5. Clear admin credentials (`POSTGRES_PASSWORD`, `DATABASE_URL`) before launching Streamlit
    if invoked without `--bootstrap-only`.
 """
@@ -37,7 +36,7 @@ from config.logging_config import get_logger, setup_logging
 from config.settings import PROJECT_ROOT
 from data_quality.validator import validate_post_repair
 from db.connection import app_health_check, get_session, wait_for_db
-from db.inspector import atomic_write_text
+from db.io import atomic_write_text
 from etl.pipeline import _offline_advisor, run_etl_pipeline
 from etl.restore import (
     DEFAULT_DUMP_FILENAME,
@@ -148,9 +147,14 @@ def ensure_runtime_bootstrap(
             "refusing to overwrite an existing database or serve partial data."
         )
 
+    # Create/repair missing raw schema objects BEFORE running strict verify_restore().
+    if _count_schema_tables("raw") < EXPECTED_TABLE_COUNT:
+        logger.info("`raw` schema absent or incomplete — running non-destructive create_raw_schema()...")
+        create_raw_schema()
+
     verify_summary = verify_restore()
     if not _is_restore_verified(verify_summary) or not app_health_check():
-        logger.info("Repairing missing `raw` objects/protections or `hvia_app` grants non-destructively...")
+        logger.info("Repairing missing `raw` protections or `hvia_app` grants non-destructively...")
         create_raw_schema()
         verify_summary = verify_restore()
         if not _is_restore_verified(verify_summary) or not app_health_check():
@@ -165,24 +169,30 @@ def ensure_runtime_bootstrap(
     analytics_missing = analytics_tables < 11 or analytics_invoices == 0
 
     etl_executed = False
-    validation_executed = False
     if force_etl or analytics_missing:
         use_no_ai = _env_flag("HVIA_ETL_NO_AI", default=True)
+        # Preserve accepted Ollama/staging repairs if `staging` already exists cleanly unless forced.
+        staging_ready = _count_schema_tables("staging") >= EXPECTED_TABLE_COUNT
+        skip_repairs = staging_ready and not force_etl
         logger.info(
-            "Running idempotent ETL bootstrap (analytics_tables=%d, fact_invoices=%d, force=%s, no_ai=%s)",
+            "Running idempotent ETL bootstrap (analytics_tables=%d, fact_invoices=%d, "
+            "staging_ready=%s, skip_repairs=%s, force=%s, no_ai=%s)",
             analytics_tables,
             analytics_invoices,
+            staging_ready,
+            skip_repairs,
             force_etl,
             use_no_ai,
         )
-        # Clear prior reports so interrupted ETL/validation never leaves stale readiness files.
         summary_out.unlink(missing_ok=True)
         dq_out.unlink(missing_ok=True)
 
-        advisor = _offline_advisor() if use_no_ai else None
+        advisor = _offline_advisor() if (use_no_ai and not skip_repairs) else None
         etl_report = run_etl_pipeline(
             advisor=advisor,
-            check_ai_availability=not use_no_ai,
+            check_ai_availability=(not use_no_ai) and (not skip_repairs),
+            skip_repairs=skip_repairs,
+            skip_review_queue=skip_repairs,
         )
         if etl_report.status != "COMPLETED" or not etl_report.parity_ok or not etl_report.raw_unmodified:
             raise RuntimeError(
@@ -191,7 +201,6 @@ def ensure_runtime_bootstrap(
             )
 
         val_report = validate_post_repair(staging_schema="staging", analytics_schema="analytics")
-        validation_executed = True
         if not val_report.passed:
             raise RuntimeError("Post-repair Pandera/SQL validation failed during Docker bootstrap.")
 
@@ -201,19 +210,19 @@ def ensure_runtime_bootstrap(
         analytics_tables = _count_schema_tables("analytics")
         analytics_invoices = _analytics_fact_invoices_count()
     else:
-        if not dq_out.is_file():
-            logger.info(
-                "Populated `analytics` found (%d invoices) with missing DQ report — running read-only validation only",
-                analytics_invoices,
-            )
-            val_report = validate_post_repair(staging_schema="staging", analytics_schema="analytics")
-            validation_executed = True
-            if not val_report.passed:
-                raise RuntimeError("Read-only post-repair validation failed for existing analytics/staging state.")
-            atomic_write_text(dq_out, val_report.model_dump_json(indent=2))
+        # Always verify live staging + analytics via read-only validation rather than trusting
+        # potentially stale or tampered report JSONs from previous runs.
+        logger.info(
+            "Verifying existing `staging` & `analytics` (%d invoices) via read-only post-repair validation...",
+            analytics_invoices,
+        )
+        val_report = validate_post_repair(staging_schema="staging", analytics_schema="analytics")
+        if not val_report.passed:
+            raise RuntimeError("Read-only post-repair validation failed for existing analytics/staging state.")
+        atomic_write_text(dq_out, val_report.model_dump_json(indent=2))
         if not summary_out.is_file():
             logger.warning(
-                "%s is absent while `analytics` is already populated; skipping destructive ETL rebuild "
+                "%s is absent while `analytics` is populated; skipping destructive ETL rebuild "
                 "to preserve existing staging repairs and accepted AI matches.",
                 summary_out.name,
             )
@@ -224,7 +233,7 @@ def ensure_runtime_bootstrap(
         "analytics_tables": analytics_tables,
         "analytics_invoices": analytics_invoices,
         "etl_executed": etl_executed,
-        "validation_executed": validation_executed,
+        "validation_executed": True,
     }
 
 
@@ -249,7 +258,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.bootstrap_only:
         return 0
 
-    # Defense-in-depth: strip admin DB credentials if running directly as Streamlit launcher.
     os.environ.pop("POSTGRES_PASSWORD", None)
     os.environ.pop("DATABASE_URL", None)
 

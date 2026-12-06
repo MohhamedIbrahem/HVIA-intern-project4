@@ -26,6 +26,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from sqlalchemy.engine import make_url
+
 from config.logging_config import get_logger, log_execution, setup_logging
 from config.settings import PROJECT_ROOT, get_settings
 
@@ -106,22 +108,52 @@ def _psql_env(password: str) -> dict[str, str]:
     return env
 
 
+def _resolve_admin_conn_params(settings, *, db_override: str | None = None) -> tuple[str, int, str, str, str]:
+    """Return `(host, port, user, database, password)` supporting both POSTGRES_PASSWORD and DATABASE_URL-only configs."""
+    if settings.postgres_password is not None:
+        pwd = settings.postgres_password.get_secret_value()
+        if pwd:
+            return (
+                settings.postgres_host,
+                int(settings.postgres_port),
+                settings.postgres_user,
+                db_override or settings.postgres_db,
+                pwd,
+            )
+    if settings.database_url:
+        parsed = make_url(settings.database_url)
+        if parsed.password:
+            return (
+                parsed.host or settings.postgres_host,
+                int(parsed.port or settings.postgres_port),
+                parsed.username or settings.postgres_user,
+                db_override or parsed.database or settings.postgres_db,
+                parsed.password,
+            )
+    raise RuntimeError(
+        "Admin PostgreSQL password is not configured in POSTGRES_PASSWORD or DATABASE_URL."
+    )
+
+
 def _psql(sql: str, *, db: str | None = None) -> str:
     """Execute SQL via psql inside the Postgres container or directly over TCP in Docker."""
     settings = get_settings()
     target_db = db or settings.postgres_db
     if _direct_psql_enabled():
+        host, port, user, resolved_db, password = _resolve_admin_conn_params(
+            settings, db_override=db
+        )
         cmd = [
             "psql",
-            "-h", settings.postgres_host,
-            "-p", str(settings.postgres_port),
-            "-U", settings.postgres_user,
-            "-d", target_db,
+            "-h", host,
+            "-p", str(port),
+            "-U", user,
+            "-d", resolved_db,
             "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c", sql,
         ]
         result = subprocess.run(
             cmd,
-            env=_psql_env(settings.postgres_password.get_secret_value()),
+            env=_psql_env(password),
             check=False,
             capture_output=True,
             text=True,
@@ -146,17 +178,20 @@ def _psql_stdin(sql: str, *, db: str | None = None) -> str:
     settings = get_settings()
     target_db = db or settings.postgres_db
     if _direct_psql_enabled():
+        host, port, user, resolved_db, password = _resolve_admin_conn_params(
+            settings, db_override=db
+        )
         cmd = [
             "psql",
-            "-h", settings.postgres_host,
-            "-p", str(settings.postgres_port),
-            "-U", settings.postgres_user,
-            "-d", target_db,
+            "-h", host,
+            "-p", str(port),
+            "-U", user,
+            "-d", resolved_db,
             "-t", "-A", "-v", "ON_ERROR_STOP=1",
         ]
         result = subprocess.run(
             cmd,
-            env=_psql_env(settings.postgres_password.get_secret_value()),
+            env=_psql_env(password),
             check=False,
             input=sql,
             capture_output=True,
@@ -227,17 +262,20 @@ def execute_restore(*, db: str | None = None, dump_path: Path | None = None) -> 
     logger.info("Restoring dump into database: %s", target_db)
     if _direct_psql_enabled():
         resolved = dump_path or Path(CONTAINER_DUMP_PATH)
+        host, port, user, resolved_db, password = _resolve_admin_conn_params(
+            settings, db_override=db
+        )
         result = subprocess.run(
             [
                 "psql",
-                "-h", settings.postgres_host,
-                "-p", str(settings.postgres_port),
-                "-U", settings.postgres_user,
-                "-d", target_db,
+                "-h", host,
+                "-p", str(port),
+                "-U", user,
+                "-d", resolved_db,
                 "-v", "ON_ERROR_STOP=1",
                 "-f", str(resolved),
             ],
-            env=_psql_env(settings.postgres_password.get_secret_value()),
+            env=_psql_env(password),
             check=False,
             capture_output=True,
             text=True,

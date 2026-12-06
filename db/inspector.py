@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import tempfile
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +28,7 @@ from sqlalchemy.orm import Session
 from config.logging_config import get_logger, log_execution, setup_logging
 from config.settings import PROJECT_ROOT
 from db.connection import get_app_session
+from db.io import atomic_write_text
 from db.queries import get_schema_row_counts, validate_schema_name
 
 logger = get_logger(__name__)
@@ -760,7 +760,7 @@ def _companion_schema_link(output_path: Path | None) -> str:
     companion = (DEFAULT_MARKDOWN_DOC_PATH.parent / "analytics_and_audit_schema.md").resolve()
     if output_path is None:
         return companion.name
-    base_dir = output_path.resolve().parent
+    base_dir = output_path.parent.resolve()
     if base_dir == companion.parent:
         return companion.name
     try:
@@ -906,24 +906,6 @@ def render_schema_markdown(
     )
 
     return "\n".join(lines).rstrip() + "\n"
-
-
-def atomic_write_text(target: Path, content: str) -> Path:
-    """Write UTF-8 text atomically via a temporary file in the same directory."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return target
-
-
-_atomic_write_text = atomic_write_text
 
 
 def write_schema_json(

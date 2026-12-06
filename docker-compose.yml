@@ -140,7 +140,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_DIR: /app/logs
     volumes:
-      - ./reports:/app/reports
+      - ./reports:/app/reports:ro
       - ./logs:/app/logs
     entrypoint: []
     command:

@@ -29,9 +29,7 @@ Security & Governance:
 from __future__ import annotations
 
 import argparse
-import os
 import sys
-import tempfile
 import time
 from collections import Counter
 from datetime import UTC, datetime
@@ -50,10 +48,11 @@ from sqlalchemy.orm import Session
 from config.logging_config import get_logger, log_execution, setup_logging
 from config.settings import PROJECT_ROOT
 from data_quality.diagnoser import DiagnosisReport, DQIssue, run_diagnosis
-from data_quality.rules._audit_common import quote_ident, resolve_distinct_export_paths
+from data_quality.rules._utils import quote_ident, resolve_distinct_export_paths
 from data_quality.transform_rules import TIER1_ARABIC_TEXT_TARGETS, TIER1_PHONE_TARGETS
 from db.connection import get_session
-from db.inspector import atomic_write_text, inspect_schema
+from db.inspector import inspect_schema
+from db.io import atomic_save_workbook, atomic_write_text
 from db.queries import begin_repeatable_read_sync, validate_schema_name
 from etl.load import ANALYTICS_TABLE_ORDER
 from etl.transform import (
@@ -1529,18 +1528,7 @@ def write_validation_excel(report: ValidationReport, xlsx_path: Path) -> Path:
         for reason in report.failure_reasons:
             ws_fail.append([reason])
 
-    xlsx_path = Path(xlsx_path)
-    xlsx_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{xlsx_path.name}.", suffix=".tmp", dir=xlsx_path.parent)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        wb.save(str(tmp_path))
-        os.replace(tmp_path, xlsx_path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return xlsx_path
+    return atomic_save_workbook(wb, Path(xlsx_path))
 
 
 def export_validation_artifacts(

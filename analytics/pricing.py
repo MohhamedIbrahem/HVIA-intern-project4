@@ -19,22 +19,51 @@ Non-Negotiable Guarantees:
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
-from datetime import date, datetime
+from collections.abc import Mapping, Sequence
+from datetime import date
 from decimal import Decimal
-from typing import Any, TypeVar
+from typing import Any
 
-import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from analytics._common import (
+    df_from_models as _df_from_models,
+)
+from analytics._common import (
+    execute_in_readonly_snapshot as _execute_in_readonly_snapshot,
+)
+from analytics._common import (
+    is_missing_scalar as _is_missing,
+)
+from analytics._common import (
+    normalize_id_tuple as _normalize_id_tuple,
+)
+from analytics._common import (
+    normalize_str_tuple as _normalize_str_tuple,
+)
+from analytics._common import (
+    records_from_input as _records_from_input,
+)
+from analytics._common import (
+    to_clean_decimal as _to_clean_decimal,
+)
+from analytics._common import (
+    to_optional_date as _to_optional_date,
+)
+from analytics._common import (
+    to_optional_int as _to_optional_int,
+)
+from analytics._common import (
+    to_optional_str as _to_optional_str,
+)
+from analytics._common import (
+    validate_analytics_schema as _validate_analytics_schema,
+)
 from config.logging_config import get_logger, log_execution
 from data_quality.rules._utils import quote_ident
-from db.connection import get_app_session
-from db.queries import begin_repeatable_read_sync, validate_schema_name
 from etl.transform import (
     MARGIN_BAND_HIGH,
     MARGIN_BAND_INVALID,
@@ -49,9 +78,6 @@ from etl.transform import (
 
 logger = get_logger("analytics.pricing")
 
-_T = TypeVar("_T")
-
-ANALYTICS_READ_SCHEMAS: frozenset[str] = frozenset({"analytics"})
 PRICE_VARIANCE_TOLERANCE = Decimal("0.01")
 QTY_SCALE = Decimal("0.001")
 MONEY_SCALE = Decimal("0.01")
@@ -66,76 +92,6 @@ MARGIN_BAND_ORDER: tuple[MarginBand, ...] = (
 )
 
 
-# ---------------------------------------------------------------------------
-# Internal Normalization & Safety Helpers
-# ---------------------------------------------------------------------------
-def _validate_analytics_schema(analytics_schema: str) -> str:
-    safe = validate_schema_name(analytics_schema)
-    if safe not in ANALYTICS_READ_SCHEMAS:
-        raise PermissionError(
-            f"Pricing engine may only query {sorted(ANALYTICS_READ_SCHEMAS)}, got {safe!r}"
-        )
-    return safe
-
-
-def _is_missing(val: Any) -> bool:
-    if val is None:
-        return True
-    if isinstance(val, (list, tuple, dict, set)):
-        return False
-    try:
-        na_result = pd.isna(val)
-    except (TypeError, ValueError):
-        return False
-    return isinstance(na_result, (bool, np.bool_)) and bool(na_result)
-
-
-def _to_optional_int(val: Any) -> int | None:
-    if _is_missing(val):
-        return None
-    if isinstance(val, str) and not val.strip():
-        return None
-    return int(val)
-
-
-def _to_optional_str(val: Any) -> str | None:
-    if _is_missing(val):
-        return None
-    text_val = str(val)
-    return text_val
-
-
-def _to_optional_date(val: Any) -> date | None:
-    if _is_missing(val):
-        return None
-    if isinstance(val, pd.Timestamp):
-        return val.date()
-    if isinstance(val, datetime):
-        return val.date()
-    if isinstance(val, date):
-        return val
-    if isinstance(val, str):
-        stripped = val.strip()
-        if not stripped:
-            return None
-        try:
-            return date.fromisoformat(stripped)
-        except ValueError:
-            return datetime.fromisoformat(stripped).date()
-    raise TypeError(f"Unsupported date value type: {type(val).__name__}")
-
-
-def _to_clean_decimal(val: Any, default: Decimal = Decimal(0)) -> Decimal:
-    if _is_missing(val):
-        return default
-    if isinstance(val, str) and not val.strip():
-        return default
-    dec = _to_decimal(val, default=default)
-    if not dec.is_finite():
-        raise ValueError(f"Numeric value must be finite, got {val!r}")
-    return dec
-
-
 def _to_optional_sale_price(val: Any) -> Decimal | None:
     if _is_missing(val):
         return None
@@ -145,122 +101,6 @@ def _to_optional_sale_price(val: Any) -> Decimal | None:
     if not dec.is_finite():
         return None
     return dec.quantize(MONEY_SCALE)
-
-
-def _records_from_input(data: Sequence[Mapping[str, Any]] | pd.DataFrame | None) -> list[dict[str, Any]]:
-    if data is None:
-        return []
-    if isinstance(data, pd.DataFrame):
-        if data.empty:
-            return []
-        return data.to_dict(orient="records")
-    return [dict(row) for row in data]
-
-
-def _normalize_id_tuple(val: Any) -> tuple[int, ...] | None:
-    if val is None:
-        return None
-    seen: list[int] = []
-    for item in val:
-        parsed = _to_optional_int(item)
-        if parsed is not None and parsed not in seen:
-            seen.append(parsed)
-    return tuple(seen)
-
-
-def _normalize_str_tuple(val: Any) -> tuple[str, ...] | None:
-    if val is None:
-        return None
-    seen: list[str] = []
-    for item in val:
-        if not _is_missing(item):
-            s = str(item).strip()
-            if s and s not in seen:
-                seen.append(s)
-    return tuple(seen)
-
-
-def _df_from_models(models: Sequence[BaseModel], model_cls: type[BaseModel]) -> pd.DataFrame:
-    cols = list(model_cls.model_fields)
-    if not models:
-        return pd.DataFrame(columns=cols)
-    return pd.DataFrame([m.model_dump() for m in models], columns=cols)
-
-
-def _execute_in_readonly_snapshot(
-    session: Session | None,
-    *,
-    require_consistent_snapshot: bool,
-    fn: Callable[[Session], _T],
-) -> _T:
-    def _run(active_session: Session) -> _T:
-        if isinstance(active_session, Session) and (
-            active_session.new or active_session.dirty or active_session.deleted
-        ):
-            raise ValueError(
-                "Pricing engine cannot run on a Session with pending ORM changes "
-                "(new/dirty/deleted) because queries may trigger autoflush."
-            )
-
-        in_tx_fn = getattr(active_session, "in_transaction", None)
-        is_active_tx = bool(callable(in_tx_fn) and in_tx_fn())
-        if not is_active_tx and isinstance(active_session, Session):
-            try:
-                bind = active_session.get_bind()
-                in_conn_tx = getattr(bind, "in_transaction", None)
-                if callable(in_conn_tx) and in_conn_tx():
-                    is_active_tx = True
-            except SQLAlchemyError:
-                pass
-
-        started_tx = False
-        try:
-            if not is_active_tx:
-                # Set ownership before Session.connection() so pool-timeout/checkout
-                # failures roll back any logical transaction started on the session.
-                started_tx = True
-                begin_repeatable_read_sync(active_session)
-                active_session.execute(text("SET TRANSACTION READ ONLY"))
-            elif session is not None and require_consistent_snapshot:
-                if isinstance(active_session, Session):
-                    conn = active_session.connection()
-                    get_iso = getattr(conn, "get_isolation_level", None)
-                    conn_iso = get_iso() if callable(get_iso) else None
-                    if isinstance(conn_iso, str) and conn_iso.strip().upper() == "AUTOCOMMIT":
-                        raise ValueError(
-                            "Active caller transaction cannot run in AUTOCOMMIT mode for "
-                            "consistent snapshots."
-                        )
-                    raw_conn = getattr(conn, "connection", None)
-                    driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
-                    if getattr(driver_conn, "autocommit", None) is True:
-                        raise ValueError(
-                            "Active caller DBAPI connection has autocommit=True and cannot "
-                            "hold a single consistent snapshot."
-                        )
-                iso_raw = active_session.execute(text("SHOW transaction_isolation")).scalar()
-                ro_raw = active_session.execute(text("SHOW transaction_read_only")).scalar()
-                iso_norm = str(iso_raw or "").strip().lower()
-                ro_norm = str(ro_raw or "").strip().lower()
-                if iso_norm not in {"repeatable read", "serializable"} or ro_norm != "on":
-                    raise ValueError(
-                        "Active caller transaction must use REPEATABLE READ or SERIALIZABLE "
-                        "isolation with READ ONLY mode for consistent snapshots "
-                        f"(got isolation={iso_raw!r}, read_only={ro_raw!r}). "
-                        "Pass require_consistent_snapshot=False only when reading inside an "
-                        "uncommitted caller transaction."
-                    )
-            return fn(active_session)
-        finally:
-            if started_tx:
-                rollback_fn = getattr(active_session, "rollback", None)
-                if callable(rollback_fn):
-                    rollback_fn()
-
-    if session is not None:
-        return _run(session)
-    with get_app_session() as own_session:
-        return _run(own_session)
 
 
 # ---------------------------------------------------------------------------

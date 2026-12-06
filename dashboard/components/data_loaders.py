@@ -31,7 +31,7 @@ from analytics.rfm import analyze_rfm
 from analytics.treasury import analyze_treasury
 from config.logging_config import get_logger
 from config.settings import PROJECT_ROOT, get_settings
-from data_quality.rules._audit_common import quote_ident
+from data_quality.rules._utils import quote_ident
 from db.connection import DatabaseConnectionError, DatabaseQueryError, app_health_check
 
 logger = get_logger("dashboard.data_loaders")
