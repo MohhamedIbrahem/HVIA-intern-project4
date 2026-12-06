@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 from datetime import date
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
@@ -484,16 +484,13 @@ class TestExecutiveKPIsUnit:
         mock_sess.dirty = ()
         mock_sess.deleted = ()
         mock_sess.get_bind.return_value.in_transaction.return_value = False
-        mock_sess.in_transaction.side_effect = [False, True]
+        mock_sess.in_transaction.return_value = False
         mock_sess.execute.side_effect = RuntimeError("SET TRANSACTION READ ONLY failed")
 
-        with (
-            patch("analytics.kpis.begin_repeatable_read_sync") as begin_rr,
-            pytest.raises(RuntimeError, match="READ ONLY"),
-        ):
+        with pytest.raises(RuntimeError, match="READ ONLY"):
             compute_executive_kpis(session=mock_sess)
 
-        begin_rr.assert_called_once_with(mock_sess)
+        mock_sess.execute.assert_called_once()
         mock_sess.rollback.assert_called_once_with()
 
         # Active caller tx already in REPEATABLE READ + READ ONLY must NOT be rolled back

@@ -40,14 +40,10 @@ from config.logging_config import (
     setup_logging,
 )
 from config.settings import PROJECT_ROOT
+from data_quality.rules._utils import quote_ident
 from db.connection import async_dispose_engines, get_app_async_session, get_app_session
-from db.inspector import (
-    ColumnMetadata,
-    SchemaMetadata,
-    TableMetadata,
-    atomic_write_text,
-    inspect_schema,
-)
+from db.inspector import ColumnMetadata, SchemaMetadata, TableMetadata, inspect_schema
+from db.io import atomic_write_text
 from db.queries import begin_repeatable_read_sync, validate_schema_name
 
 logger = get_logger(__name__)
@@ -171,13 +167,6 @@ class SchemaProfile(BaseModel):
 # ---------------------------------------------------------------------------
 # Internal Helpers (Shared by Sync & Async Profilers)
 # ---------------------------------------------------------------------------
-def _quote_ident(ident: str) -> str:
-    """Escape and double-quote a validated PostgreSQL identifier."""
-    if not ident or "\x00" in ident:
-        raise ValueError(f"Invalid PostgreSQL identifier: {ident!r}")
-    return '"' + ident.replace('"', '""') + '"'
-
-
 def _classify_column(col: ColumnMetadata) -> ColumnCategory:
     """Map PostgreSQL column catalog types into a profiling category."""
     if col.data_type == "ARRAY":
@@ -275,7 +264,7 @@ def _build_empty_table_profile(table: TableMetadata) -> TableProfile:
 def _column_aggregate_expressions(idx: int, col: ColumnMetadata, category: ColumnCategory) -> list[str]:
     """Build SQL aggregate SELECT items for a single column using alias prefix `c{idx}`."""
     p = f"c{idx}"
-    qcol = _quote_ident(col.name)
+    qcol = quote_ident(col.name)
     is_plain_json = category == "json" and (col.data_type == "json" or col.udt_name == "json")
     distinct_expr = f"{qcol}::text" if (is_plain_json or category == "other") else qcol
 
@@ -337,7 +326,7 @@ def _build_table_profile_queries(
     Build batched single-table aggregate SQL statements `(sql, uses_anomaly_param)`.
     """
     validate_schema_name(schema)
-    qualified_table = f"{_quote_ident(schema)}.{_quote_ident(table.name)}"
+    qualified_table = f"{quote_ident(schema)}.{quote_ident(table.name)}"
 
     if not table.columns:
         return [(f"SELECT COUNT(*)::bigint AS _row_count FROM {qualified_table}", False)]

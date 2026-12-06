@@ -19,16 +19,14 @@ Guarantees:
 
 from __future__ import annotations
 
-import os
-import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from config.logging_config import get_logger
 from config.settings import PROJECT_ROOT
-from data_quality.rules._audit_common import resolve_distinct_export_paths
-from db.inspector import atomic_write_text
+from data_quality.rules._utils import resolve_distinct_export_paths
+from db.io import atomic_save_workbook, atomic_write_text
 
 if TYPE_CHECKING:
     from data_quality.diagnoser import DiagnosisReport
@@ -267,18 +265,7 @@ def write_diagnosis_excel(report: DiagnosisReport, xlsx_path: Path) -> Path:
             ws_errors.append([err])
         ws_errors.column_dimensions["A"].width = 80
 
-    # Atomic write via temp file
-    xlsx_path = Path(xlsx_path)
-    xlsx_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{xlsx_path.name}.", suffix=".tmp", dir=xlsx_path.parent)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        wb.save(str(tmp_path))
-        os.replace(tmp_path, xlsx_path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    xlsx_path = atomic_save_workbook(wb, Path(xlsx_path))
 
     logger.info("Excel diagnosis report written to %s (%d issues)", xlsx_path, report.total_issues)
     return xlsx_path

@@ -27,30 +27,17 @@ from typing import Any
 import pandas as pd
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from analytics._common import execute_in_readonly_snapshot, validate_analytics_schema
 from config.logging_config import get_logger, log_execution
-from data_quality.rules._audit_common import quote_ident
-from db.connection import get_session
-from db.queries import begin_repeatable_read_sync, validate_schema_name
+from data_quality.rules._utils import quote_ident
 
 logger = get_logger(__name__)
-
-ANALYTICS_READ_SCHEMAS: frozenset[str] = frozenset({"analytics"})
 
 _TWO_PLACES = Decimal("0.01")
 _FOUR_PLACES = Decimal("0.0001")
 _HUNDRED = Decimal(100)
-
-
-def _validate_analytics_schema(schema_name: str) -> str:
-    safe = validate_schema_name(schema_name)
-    if safe not in ANALYTICS_READ_SCHEMAS:
-        raise PermissionError(
-            f"Analytics modules must query from 'analytics' only, got {safe!r}."
-        )
-    return safe
 
 
 def _to_decimal(val: Any, default: Decimal = Decimal(0)) -> Decimal:
@@ -723,7 +710,7 @@ def compute_executive_kpis(
     Query `analytics` tables inside a read-only consistent snapshot and return
     executive KPIs, branch breakdown, sales rep ranking, payment mix, and trends.
     """
-    safe_schema = _validate_analytics_schema(analytics_schema)
+    safe_schema = validate_analytics_schema(analytics_schema)
     flt = KPIFilter(
         date_from=date_from,
         date_to=date_to,
@@ -734,131 +721,91 @@ def compute_executive_kpis(
     q = quote_ident(safe_schema)
 
     def _run_with_session(active_session: Session) -> ExecutiveDashboardSummary:
-        if isinstance(active_session, Session) and (
-            active_session.new or active_session.dirty or active_session.deleted
-        ):
-            raise ValueError(
-                "compute_executive_kpis cannot run on a Session with pending ORM changes."
+        invoices = (
+            active_session.execute(
+                text(
+                    f"SELECT invoice_id, customer_id, branch_id, sales_person_id, "
+                    f"status, is_draft, is_valid_order, subtotal, discount_amount, "
+                    f"shipping_price, total, paid_amount, remaining_amount, cairo_date "
+                    f"FROM {q}.fact_invoices"
+                )
             )
+            .mappings()
+            .all()
+        )
+        branches = (
+            active_session.execute(
+                text(f"SELECT branch_id, name, active FROM {q}.dim_branches")
+            )
+            .mappings()
+            .all()
+        )
+        sales_people = (
+            active_session.execute(
+                text(f"SELECT sales_person_id, branch_id, active FROM {q}.dim_sales_people")
+            )
+            .mappings()
+            .all()
+        )
+        payments = (
+            active_session.execute(
+                text(
+                    f"SELECT payment_id, invoice_id, branch_id, amount, method, cairo_date "
+                    f"FROM {q}.fact_payments"
+                )
+            )
+            .mappings()
+            .all()
+        )
+        refunds = (
+            active_session.execute(
+                text(
+                    f"SELECT source_pk, invoice_id, branch_id, amount, cairo_date "
+                    f"FROM {q}.fact_treasury_movements WHERE source_table = 'refunds'"
+                )
+            )
+            .mappings()
+            .all()
+        )
+        cal_dates = (
+            active_session.execute(
+                text(f"SELECT calendar_date FROM {q}.dim_dates ORDER BY calendar_date")
+            )
+            .mappings()
+            .all()
+        )
 
-        started_tx = False
-        try:
-            in_tx = getattr(active_session, "in_transaction", None)
-            is_active_tx = bool(callable(in_tx) and in_tx())
-            if not is_active_tx and isinstance(active_session, Session):
-                try:
-                    bind = active_session.get_bind()
-                    in_conn_tx = getattr(bind, "in_transaction", None)
-                    if callable(in_conn_tx) and in_conn_tx():
-                        is_active_tx = True
-                except SQLAlchemyError:
-                    pass
-
-            if not is_active_tx:
-                begin_repeatable_read_sync(active_session)
-                if isinstance(active_session, Session):
-                    started_tx = bool(callable(in_tx) and in_tx())
-                    active_session.execute(text("SET TRANSACTION READ ONLY"))
-            elif session is not None and require_consistent_snapshot:
-                iso_raw = active_session.execute(text("SHOW transaction_isolation")).scalar()
-                ro_raw = active_session.execute(text("SHOW transaction_read_only")).scalar()
-                iso_norm = str(iso_raw or "").strip().lower()
-                ro_norm = str(ro_raw or "").strip().lower()
-                if iso_norm not in {"repeatable read", "serializable"} or ro_norm != "on":
-                    raise ValueError(
-                        "Active caller transaction must use REPEATABLE READ/SERIALIZABLE isolation "
-                        f"and READ ONLY mode for consistent KPI snapshots (got isolation={iso_raw!r}, "
-                        f"read_only={ro_raw!r}). Pass require_consistent_snapshot=False only to query "
-                        "uncommitted caller transaction changes."
+        resolved_targets: Sequence[dict[str, Any]] | pd.DataFrame | None = sales_targets
+        if resolved_targets is None:
+            has_targets_tbl = active_session.execute(
+                text("SELECT to_regclass(:reg)"),
+                {"reg": f"{safe_schema}.sales_targets"},
+            ).scalar_one()
+            if has_targets_tbl is not None:
+                resolved_targets = [
+                    dict(r)
+                    for r in active_session.execute(
+                        text(f"SELECT sales_person_id, month, target_amount FROM {q}.sales_targets")
                     )
+                    .mappings()
+                    .all()
+                ]
 
-            invoices = (
-                active_session.execute(
-                    text(
-                        f"SELECT invoice_id, customer_id, branch_id, sales_person_id, "
-                        f"status, is_draft, is_valid_order, subtotal, discount_amount, "
-                        f"shipping_price, total, paid_amount, remaining_amount, cairo_date "
-                        f"FROM {q}.fact_invoices"
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            branches = (
-                active_session.execute(
-                    text(f"SELECT branch_id, name, active FROM {q}.dim_branches")
-                )
-                .mappings()
-                .all()
-            )
-            sales_people = (
-                active_session.execute(
-                    text(f"SELECT sales_person_id, branch_id, active FROM {q}.dim_sales_people")
-                )
-                .mappings()
-                .all()
-            )
-            payments = (
-                active_session.execute(
-                    text(
-                        f"SELECT payment_id, invoice_id, branch_id, amount, method, cairo_date "
-                        f"FROM {q}.fact_payments"
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            refunds = (
-                active_session.execute(
-                    text(
-                        f"SELECT source_pk, invoice_id, branch_id, amount, cairo_date "
-                        f"FROM {q}.fact_treasury_movements WHERE source_table = 'refunds'"
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            cal_dates = (
-                active_session.execute(
-                    text(f"SELECT calendar_date FROM {q}.dim_dates ORDER BY calendar_date")
-                )
-                .mappings()
-                .all()
-            )
+        return compute_kpis_from_records(
+            invoices=[dict(r) for r in invoices],
+            branches=[dict(r) for r in branches],
+            sales_people=[dict(r) for r in sales_people],
+            payments=[dict(r) for r in payments],
+            refunds=[dict(r) for r in refunds],
+            calendar_dates=[dict(r) for r in cal_dates],
+            sales_targets=resolved_targets,
+            kpi_filter=flt,
+            analytics_schema=safe_schema,
+            fill_zero_days=fill_zero_days,
+        )
 
-            resolved_targets: Sequence[dict[str, Any]] | pd.DataFrame | None = sales_targets
-            if resolved_targets is None:
-                has_targets_tbl = active_session.execute(
-                    text("SELECT to_regclass(:reg)"),
-                    {"reg": f"{safe_schema}.sales_targets"},
-                ).scalar_one()
-                if has_targets_tbl is not None:
-                    resolved_targets = [
-                        dict(r)
-                        for r in active_session.execute(
-                            text(f"SELECT sales_person_id, month, target_amount FROM {q}.sales_targets")
-                        )
-                        .mappings()
-                        .all()
-                    ]
-
-            return compute_kpis_from_records(
-                invoices=[dict(r) for r in invoices],
-                branches=[dict(r) for r in branches],
-                sales_people=[dict(r) for r in sales_people],
-                payments=[dict(r) for r in payments],
-                refunds=[dict(r) for r in refunds],
-                calendar_dates=[dict(r) for r in cal_dates],
-                sales_targets=resolved_targets,
-                kpi_filter=flt,
-                analytics_schema=safe_schema,
-                fill_zero_days=fill_zero_days,
-            )
-        finally:
-            if session is not None and started_tx:
-                active_session.rollback()
-
-    if session is not None:
-        return _run_with_session(session)
-    with get_session() as read_session:
-        return _run_with_session(read_session)
+    return execute_in_readonly_snapshot(
+        session,
+        require_consistent_snapshot=require_consistent_snapshot,
+        fn=_run_with_session,
+    )

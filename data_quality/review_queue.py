@@ -44,7 +44,7 @@ from sqlalchemy.orm import Session
 from config.logging_config import get_logger, log_execution, setup_logging
 from config.settings import PROJECT_ROOT
 from data_quality.repairer import ensure_dq_audit_schema
-from data_quality.rules._audit_common import (
+from data_quality.rules._utils import (
     classify_scan_error,
     execute_in_savepoint,
     extract_record_id,
@@ -55,7 +55,8 @@ from data_quality.rules.completeness import scan_schema_completeness
 from data_quality.rules.duplicates import scan_schema_duplicates
 from data_quality.rules.referential import scan_schema_referential
 from db.connection import get_session
-from db.inspector import SchemaMetadata, atomic_write_text, inspect_schema
+from db.inspector import SchemaMetadata, inspect_schema
+from db.io import atomic_write_text
 from db.queries import begin_repeatable_read_sync, validate_schema_name
 
 logger = get_logger(__name__)

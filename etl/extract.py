@@ -24,7 +24,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from config.logging_config import get_logger, log_execution
-from data_quality.rules._audit_common import quote_ident, resolve_row_key_columns
+from data_quality.rules._utils import quote_ident, resolve_row_key_columns
 from db.connection import get_app_session
 from db.inspector import SchemaMetadata, inspect_schema
 from db.queries import begin_repeatable_read_sync, validate_schema_name

@@ -920,12 +920,9 @@ class TestGuardsAndLazyExports:
         with pytest.raises(RuntimeError, match="query boom"):
             analyze_pricing(session=mock_session)
 
-        mock_session.connection.assert_called_once_with(
-            execution_options={"isolation_level": "REPEATABLE READ"}
-        )
         executed_sql = [str(call.args[0]) for call in mock_session.execute.call_args_list]
-        assert executed_sql[0] == "SET TRANSACTION READ ONLY"
-        assert "FROM \"analytics\".dim_products" in executed_sql[1]
+        assert executed_sql[0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+        assert 'FROM "analytics".dim_products' in executed_sql[1]
         mock_session.rollback.assert_called_once()
         mock_session.commit.assert_not_called()
 
@@ -956,7 +953,7 @@ class TestGuardsAndLazyExports:
         res_empty.mappings.return_value.all.return_value = []
         app_sess.execute.side_effect = [MagicMock(), res_empty, res_empty, res_empty]
 
-        with patch("analytics.pricing.get_app_session") as mock_get_app:
+        with patch("analytics._common.get_app_session") as mock_get_app:
             mock_get_app.return_value.__enter__.return_value = app_sess
             report = analyze_pricing()
         mock_get_app.assert_called_once_with()

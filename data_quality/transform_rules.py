@@ -57,7 +57,7 @@ from data_quality.repairer import (
     assert_mutable_schema,
     ensure_dq_audit_schema,
 )
-from data_quality.rules._audit_common import quote_ident
+from data_quality.rules._utils import quote_ident
 from data_quality.rules.arabic_text import normalize_arabic_for_matching
 from data_quality.rules.duplicates import (
     _NUMERAL_TRANS,
@@ -1038,7 +1038,7 @@ def run_repairs(
 def _cli_main() -> int:
     from config.logging_config import setup_logging
     from config.settings import PROJECT_ROOT
-    from db.inspector import atomic_write_text
+    from db.io import atomic_write_text
 
     setup_logging()
     parser = argparse.ArgumentParser(

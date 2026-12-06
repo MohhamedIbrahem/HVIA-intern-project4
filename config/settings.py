@@ -116,9 +116,9 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # --- PostgreSQL Database ---
+    # --- PostgreSQL Database (admin / restore role) ---
     postgres_user: str = "hvia_admin"
-    postgres_password: SecretStr
+    postgres_password: SecretStr | None = None
     postgres_db: str = "amira_training_lab"
     postgres_host: str = "localhost"
     postgres_port: int = 5432
@@ -154,14 +154,16 @@ class Settings(BaseSettings):
         """Construct or validate admin/app DSNs using the psycopg2 driver."""
         if self.database_url:
             self.database_url = _normalize_dsn(self.database_url, "DATABASE_URL")
-        else:
-            self.database_url = _build_psycopg2_dsn(
-                user=self.postgres_user,
-                password=self.postgres_password.get_secret_value(),
-                host=self.postgres_host,
-                port=self.postgres_port,
-                database=self.postgres_db,
-            )
+        elif self.postgres_password is not None:
+            admin_pwd = self.postgres_password.get_secret_value()
+            if admin_pwd:
+                self.database_url = _build_psycopg2_dsn(
+                    user=self.postgres_user,
+                    password=admin_pwd,
+                    host=self.postgres_host,
+                    port=self.postgres_port,
+                    database=self.postgres_db,
+                )
 
         if self.app_database_url:
             self.app_database_url = _normalize_dsn(self.app_database_url, "APP_DATABASE_URL")
@@ -175,6 +177,12 @@ class Settings(BaseSettings):
                     port=self.postgres_port,
                     database=self.postgres_db,
                 )
+
+        if not self.database_url and not self.app_database_url:
+            raise ValueError(
+                "Either POSTGRES_PASSWORD/DATABASE_URL or "
+                "POSTGRES_APP_PASSWORD/APP_DATABASE_URL must be configured."
+            )
         return self
 
     @field_validator("postgres_user", "postgres_app_user")
@@ -249,7 +257,7 @@ class Settings(BaseSettings):
     def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Override model_dump so credentials are always masked."""
         data = super().model_dump(*args, **kwargs)
-        if "postgres_password" in data:
+        if data.get("postgres_password") is not None:
             data["postgres_password"] = "***"
         if data.get("postgres_app_password") is not None:
             data["postgres_app_password"] = "***"

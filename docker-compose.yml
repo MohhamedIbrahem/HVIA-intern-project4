@@ -57,6 +57,117 @@ services:
         -c log_min_duration_statement=1000
         -c client_encoding=UTF8
 
+  # ---------------------------------------------------------------------------
+  # One-Shot Bootstrap Service (Admin Authority & Bind-Mount Ownership Init)
+  # ---------------------------------------------------------------------------
+  bootstrap:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hvia_bootstrap
+    restart: "no"
+    user: "0:0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      HVIA_IN_DOCKER: "1"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-amira_training_lab}
+      POSTGRES_USER: ${POSTGRES_USER:-hvia_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-hvia_app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}
+      OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-30}
+      OLLAMA_MAX_RETRIES: ${OLLAMA_MAX_RETRIES:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_DIR: /app/logs
+      HVIA_ETL_NO_AI: ${HVIA_ETL_NO_AI:-1}
+      HVIA_FORCE_ETL: ${HVIA_FORCE_ETL:-0}
+    volumes:
+      - ./reports:/app/reports
+      - ./logs:/app/logs
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        mkdir -p /app/logs /app/reports &&
+        chown -R 10001:10001 /app/logs /app/reports &&
+        chmod -R u+rwX /app/logs /app/reports &&
+        exec setpriv --reuid=10001 --regid=10001 --clear-groups python -m etl.docker_entrypoint --bootstrap-only
+    mem_limit: 512m
+    cpus: 1.0
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "1.0"
+
+  # ---------------------------------------------------------------------------
+  # Streamlit BI Platform (Non-Root, Read-Only App Role Only, Loopback-Bound)
+  # ---------------------------------------------------------------------------
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hvia_dashboard
+    restart: unless-stopped
+    user: "10001:10001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "${STREAMLIT_BIND_HOST:-127.0.0.1}:${STREAMLIT_PORT:-8501}:8501"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      HVIA_IN_DOCKER: "1"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-amira_training_lab}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-hvia_app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}
+      OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-30}
+      OLLAMA_MAX_RETRIES: ${OLLAMA_MAX_RETRIES:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_DIR: /app/logs
+    volumes:
+      - ./reports:/app/reports:ro
+      - ./logs:/app/logs
+    entrypoint: []
+    command:
+      [
+        "python",
+        "-m",
+        "streamlit",
+        "run",
+        "dashboard/app.py",
+        "--server.port=8501",
+        "--server.address=0.0.0.0",
+        "--server.headless=true"
+      ]
+    mem_limit: 768m
+    cpus: 1.0
+    deploy:
+      resources:
+        limits:
+          memory: 768m
+          cpus: "1.0"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
 volumes:
   pgdata:
     name: hvia_pgdata

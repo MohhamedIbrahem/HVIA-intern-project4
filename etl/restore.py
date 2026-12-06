@@ -20,10 +20,13 @@ a database that already contains application tables.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+from sqlalchemy.engine import make_url
 
 from config.logging_config import get_logger, log_execution, setup_logging
 from config.settings import PROJECT_ROOT, get_settings
@@ -94,10 +97,72 @@ def _run_docker_cmd(
     return result
 
 
+def _direct_psql_enabled() -> bool:
+    """Return True when running inside the Docker app container without a Docker daemon."""
+    return os.environ.get("HVIA_IN_DOCKER", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _psql_env(password: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PGPASSWORD"] = password
+    return env
+
+
+def _resolve_admin_conn_params(settings, *, db_override: str | None = None) -> tuple[str, int, str, str, str]:
+    """Return `(host, port, user, database, password)` supporting both POSTGRES_PASSWORD and DATABASE_URL-only configs."""
+    if settings.postgres_password is not None:
+        pwd = settings.postgres_password.get_secret_value()
+        if pwd:
+            return (
+                settings.postgres_host,
+                int(settings.postgres_port),
+                settings.postgres_user,
+                db_override or settings.postgres_db,
+                pwd,
+            )
+    if settings.database_url:
+        parsed = make_url(settings.database_url)
+        if parsed.password:
+            return (
+                parsed.host or settings.postgres_host,
+                int(parsed.port or settings.postgres_port),
+                parsed.username or settings.postgres_user,
+                db_override or parsed.database or settings.postgres_db,
+                parsed.password,
+            )
+    raise RuntimeError(
+        "Admin PostgreSQL password is not configured in POSTGRES_PASSWORD or DATABASE_URL."
+    )
+
+
 def _psql(sql: str, *, db: str | None = None) -> str:
-    """Execute SQL via psql inside the Docker container."""
+    """Execute SQL via psql inside the Postgres container or directly over TCP in Docker."""
     settings = get_settings()
     target_db = db or settings.postgres_db
+    if _direct_psql_enabled():
+        host, port, user, resolved_db, password = _resolve_admin_conn_params(
+            settings, db_override=db
+        )
+        cmd = [
+            "psql",
+            "-h", host,
+            "-p", str(port),
+            "-U", user,
+            "-d", resolved_db,
+            "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c", sql,
+        ]
+        result = subprocess.run(
+            cmd,
+            env=_psql_env(password),
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Direct psql failed:\n{result.stderr.strip()}")
+        return result.stdout.strip()
     result = _run_docker_cmd(
         _compose_cmd(
             "exec", "-T", "postgres",
@@ -109,9 +174,34 @@ def _psql(sql: str, *, db: str | None = None) -> str:
 
 
 def _psql_stdin(sql: str, *, db: str | None = None) -> str:
-    """Execute multi-statement SQL via psql stdin inside the Docker container."""
+    """Execute multi-statement SQL via psql stdin inside Docker or directly over TCP."""
     settings = get_settings()
     target_db = db or settings.postgres_db
+    if _direct_psql_enabled():
+        host, port, user, resolved_db, password = _resolve_admin_conn_params(
+            settings, db_override=db
+        )
+        cmd = [
+            "psql",
+            "-h", host,
+            "-p", str(port),
+            "-U", user,
+            "-d", resolved_db,
+            "-t", "-A", "-v", "ON_ERROR_STOP=1",
+        ]
+        result = subprocess.run(
+            cmd,
+            env=_psql_env(password),
+            check=False,
+            input=sql,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Direct psql stdin execution failed:\n{result.stderr.strip()}")
+        return result.stdout.strip()
     cmd = [
         "docker",
         *_compose_cmd(
@@ -140,10 +230,13 @@ def _psql_stdin(sql: str, *, db: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 @log_execution("restore.copy")
 def copy_dump_to_container(dump_path: Path | None = None) -> Path:
-    """Copy the SQL dump file into the PostgreSQL container."""
+    """Copy the SQL dump file into the PostgreSQL container (or resolve path in Docker)."""
     dump = dump_path or (PROJECT_ROOT / DEFAULT_DUMP_FILENAME)
     if not dump.exists():
         raise FileNotFoundError(f"SQL dump not found: {dump}")
+
+    if _direct_psql_enabled():
+        return dump
 
     logger.info(
         "Copying SQL dump to container: %s -> %s:%s",
@@ -157,9 +250,9 @@ def copy_dump_to_container(dump_path: Path | None = None) -> Path:
 # Step 2: Restore the dump
 # ---------------------------------------------------------------------------
 @log_execution("restore.execute")
-def execute_restore(*, db: str | None = None) -> None:
+def execute_restore(*, db: str | None = None, dump_path: Path | None = None) -> None:
     """
-    Execute the SQL dump inside the container.
+    Execute the SQL dump into the container.
     The dump's $student_restore_guard$ raises an error if the target
     database already contains application tables.
     """
@@ -167,15 +260,38 @@ def execute_restore(*, db: str | None = None) -> None:
     target_db = db or settings.postgres_db
 
     logger.info("Restoring dump into database: %s", target_db)
-    result = _run_docker_cmd(
-        _compose_cmd(
-            "exec", "-T", "postgres",
-            "psql", "-U", settings.postgres_user, "-d", target_db,
-            "-v", "ON_ERROR_STOP=1",
-            "-f", CONTAINER_DUMP_PATH,
-        ),
-        check=False,
-    )
+    if _direct_psql_enabled():
+        resolved = dump_path or Path(CONTAINER_DUMP_PATH)
+        host, port, user, resolved_db, password = _resolve_admin_conn_params(
+            settings, db_override=db
+        )
+        result = subprocess.run(
+            [
+                "psql",
+                "-h", host,
+                "-p", str(port),
+                "-U", user,
+                "-d", resolved_db,
+                "-v", "ON_ERROR_STOP=1",
+                "-f", str(resolved),
+            ],
+            env=_psql_env(password),
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=180,
+        )
+    else:
+        result = _run_docker_cmd(
+            _compose_cmd(
+                "exec", "-T", "postgres",
+                "psql", "-U", settings.postgres_user, "-d", target_db,
+                "-v", "ON_ERROR_STOP=1",
+                "-f", CONTAINER_DUMP_PATH,
+            ),
+            check=False,
+        )
 
     if result.returncode != 0:
         stderr = result.stderr.strip() if result.stderr else ""
@@ -1132,9 +1248,9 @@ def run_full_restore(dump_path: Path | None = None) -> dict:
     logger.info("STARTING DATABASE RESTORE")
     logger.info("=" * 60)
 
-    copy_dump_to_container(dump_path)
+    dump_resolved = copy_dump_to_container(dump_path)
     try:
-        execute_restore()
+        execute_restore(dump_path=dump_resolved)
     except RuntimeError as exc:
         if "Restore guard triggered" in str(exc):
             logger.warning(

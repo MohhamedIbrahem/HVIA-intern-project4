@@ -29,7 +29,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from config.logging_config import get_logger
-from data_quality.rules._audit_common import quote_ident
+from data_quality.rules._utils import quote_ident
 from db.connection import get_session
 from db.queries import validate_schema_name
 

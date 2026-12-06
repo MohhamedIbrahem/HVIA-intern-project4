@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from config.logging_config import get_logger, log_execution
 from data_quality.repairer import assert_mutable_schema, ensure_dq_audit_schema
-from data_quality.rules._audit_common import quote_ident
+from data_quality.rules._utils import quote_ident
 from db.connection import get_session
 from etl.extract import compute_schema_checksum
 from etl.transform import TransformBundle

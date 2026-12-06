@@ -215,8 +215,9 @@ class TestInspectorUnit:
         assert loaded.table_count == 1
         assert loaded.enums[0].labels == ["ADMIN", "OWNER"]
 
-        md_text = render_schema_markdown(meta)
+        md_text = render_schema_markdown(meta, output_path=md_file)
         assert md_file.read_text(encoding="utf-8") == md_text
+        assert "[analytics_and_audit_schema.md](analytics_and_audit_schema.md)" in render_schema_markdown(meta)
         assert "Table `users`" in md_text
         assert "`role`" in md_text
 
